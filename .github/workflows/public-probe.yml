@@ -1,0 +1,57 @@
+name: Read-only public endpoint probe
+
+on:
+  workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: Expected currently served frontend SHA (read-only comparison)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 24.19.0
+      - name: Read approved public origin without credentials
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          node --input-type=module <<'NODE'
+          import dns from 'node:dns';
+          const sha=process.env.EXPECTED_SHA;
+          if(!/^[a-f0-9]{40}$/.test(sha)) throw new Error('Full SHA required');
+          const origin='https://vision.feichuan.ltd';
+          const code=v=>typeof v==='string'&&/^[A-Z0-9_]{1,80}$/.test(v)?v:undefined;
+          try { console.log(JSON.stringify({dns:await dns.promises.lookup('vision.feichuan.ltd',{all:true})})); }
+          catch(error) { console.log(JSON.stringify({dnsError:code(error.code)})); }
+          for(const mode of ['default','explicit-honest-agent','ipv4first']) {
+            if(mode==='ipv4first') dns.setDefaultResultOrder('ipv4first');
+            for(const path of [`/?release_probe=${sha}`,'/_service/status']) {
+              const start=Date.now();let response;
+              try {
+                const headers={Accept:path.startsWith('/?')?'text/html':'application/json'};
+                if(mode==='explicit-honest-agent')headers['User-Agent']='class-release-safety/1.0';
+                response=await fetch(origin+path,{headers,method:'GET',redirect:'manual',credentials:'omit',cache:'no-store',signal:AbortSignal.timeout(10000)});
+                const out={mode,path:path.split('?')[0],status:response.status,type:response.headers.get('content-type'),
+                  releaseMatches:response.headers.get('x-class-release')===sha,cspPresent:Boolean(response.headers.get('content-security-policy')),
+                  cfRay:response.headers.get('cf-ray'),cfErrorType:response.headers.get('cf-error-type'),mitigated:response.headers.get('cf-mitigated'),
+                  urlMatches:response.url===origin+path,redirected:response.redirected};
+                if(path==='/_service/status'&&response.headers.get('content-type')?.includes('json')) {
+                  const reader=response.body.getReader();let bytes=0;const chunks=[];
+                  try {while(true){const r=await reader.read();if(r.done)break;bytes+=r.value.byteLength;if(bytes>4096)break;chunks.push(r.value)}}finally{await reader.cancel().catch(()=>{});reader.releaseLock()}
+                  out.jsonBytes=bytes;
+                  if(bytes<=4096){const value=JSON.parse(Buffer.concat(chunks).toString('utf8'));out.statusFields=Object.keys(value);out.home=value.home;out.api=value.api;out.models=value.models;out.camera=value.camera;out.stale=value.stale}
+                }
+                out.elapsedMs=Date.now()-start;console.log(JSON.stringify(out));
+              } catch(error) {console.log(JSON.stringify({mode,path:path.split('?')[0],elapsedMs:Date.now()-start,errorName:error.name,causeCode:code(error.cause?.code),errorCode:code(error.code),nestedCodes:error.cause?.errors?.map(e=>code(e.code))}));}
+              finally {try{await response?.body?.cancel()}catch{}}
+            }
+          }
+          NODE
