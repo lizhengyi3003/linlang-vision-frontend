@@ -129,6 +129,10 @@ function faceStyle(box: number[]) {
            width: 100 * (box[2] - box[0]) / width + '%', height: 100 * (box[3] - box[1]) / height + '%' }
 }
 
+function selectCamera(event: Event) {
+  void props.control.selectDevice((event.target as HTMLSelectElement).value)
+}
+
 async function chooseMode(mode: RecognitionMode) {
   if (!ensureAvailable() || changingMode.value || activeMode.value === mode) return
   modeError.value = ''
@@ -267,9 +271,10 @@ onBeforeUnmount(() => { scope.cancel(); historyGeneration += 1; historyControlle
           </div>
         </div>
         <div v-if="canPublish" class="feed-controls">
-          <label class="device-select"><Radio :size="16" /><select v-model="control.device.value" :disabled="control.active.value" aria-label="选择摄像头"
+          <label class="device-select"><Radio :size="16" /><select :value="control.device.value" :disabled="!businessReady" aria-label="选择摄像头" @change="selectCamera"
             @focus="control.refreshDevices().catch(() => undefined)">
             <option value="">默认摄像头</option>
+            <option v-if="control.device.value && !control.devices.value.some(item => item.deviceId === control.device.value)" :value="control.device.value">当前选择的摄像头（设备列表待刷新）</option>
             <option v-for="(device,index) in control.devices.value.filter(item => item.deviceId)" :key="device.deviceId" :value="device.deviceId">
               {{ device.label || '摄像头 ' + (index + 1) }}
             </option>
@@ -277,6 +282,7 @@ onBeforeUnmount(() => { scope.cancel(); historyGeneration += 1; historyControlle
           <button v-if="!control.active.value" class="button primary" type="button" :disabled="!businessReady" @click="control.start"><Play :size="16" />启动摄像头</button>
           <button v-else class="button danger-button" type="button" @click="control.stop"><Square :size="15" />停止采集</button>
         </div>
+        <p v-if="canPublish && control.opening.value" class="preview-note" role="status">{{ control.streamState.value }}</p>
         <p class="preview-note">可见页面预览最高 1 FPS；隐藏时暂停预览，采集帧率独立。</p>
         <p v-if="previewError" class="feedback error" role="status">{{ previewError }}；当前画面可能已过期。</p>
         <p v-if="control.message.value" class="feedback error feed-error" role="status">{{ control.message.value }}</p>
