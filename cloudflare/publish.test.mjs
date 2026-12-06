@@ -99,7 +99,7 @@ function fixture(options = {}) {
       if (options.staleRestoreRead && state.deploymentPosts.length > 1) return response({deployments:[before]});
       return response({deployments:[state.active]});
     }
-    if (p === script+'/settings' && method === 'GET') return response({bindings:bindings(options.staleSettings || state.latest===ids.next ? sha : oldSha),...(options.changedSettings?{compatibility_date:'changed'}:{})});
+    if (p === script+'/settings' && method === 'GET') return response({bindings:bindings(options.staleSettings || (options.settingsFollowActive?state.active.versions[0].version_id===ids.next:state.latest===ids.next) ? sha : oldSha),...(options.changedSettings?{compatibility_date:'changed'}:{})});
     if(p===script+'/versions' && method==='GET')return response({items:[{id:state.latest,number:state.latest===ids.old?1:state.latest===ids.next?2:3}]});
     if (p.startsWith(script+'/versions/') && method === 'GET') {
       const id = p.split('/').at(-1);
@@ -381,4 +381,11 @@ test('native restoration and failed browser recheck are reported separately', as
     assert.equal(error.report.rollback.status,'failed');assert.equal(error.report.rollback.native_restored,true);
     assert.equal(error.report.rollback.restored_native.deployment_id,ids.restored);return true;
   });
+});
+
+
+test('expected release marker activation is not mistaken for unrelated settings drift', async()=>{
+  const prepared=await fixture({settingsFollowActive:true}).run({operation:'prepare'});
+  const f=fixture({settingsFollowActive:true});const report=await f.run({operation:'promote',candidate:prepared});
+  assert.equal(report.status,'verified');assert.equal(f.state.active.id,ids.published);
 });

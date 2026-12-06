@@ -79,10 +79,11 @@ function releaseOf(bindings) {
   if (values.length !== 1 || !shaPattern.test(values[0].text || '')) throw failure('INVALID_RELEASE_BINDING');
   return values[0].text;
 }
-function settingsFingerprint(settings) {
+function settingsFingerprint(settings,expectedRelease) {
   const ordered=value=>Array.isArray(value)?value.map(ordered):value && typeof value==='object'
     ?Object.fromEntries(Object.keys(value).sort().map(key=>[key,ordered(value[key])])):value;
-  const clean={...settings,bindings:bindingsOf(settings.bindings).map(b=>b.type==='secret_text'?{name:b.name,type:b.type}:b)
+  const clean={...settings,bindings:bindingsOf(settings.bindings).map(b=>b.type==='secret_text'?{name:b.name,type:b.type}:
+    b.name==='FRONTEND_RELEASE' && b.type==='plain_text'?{...b,text:expectedRelease}:b)
     .sort((a,b)=>a.name<b.name?-1:a.name>b.name?1:0)};
   return createHash('sha256').update(JSON.stringify(ordered(clean))).digest('hex');
 }
@@ -205,7 +206,7 @@ export async function publishFrontend({env = process.env, fetchImpl = fetch,
   const settingsBindings = bindingsOf(settings?.bindings);
   const inheritanceSource = operation==='prepare'?await latestVersion():null;
   if(operation==='promote' && (await latestVersionId()!==candidate.native_guard.latest_version_id
-    || settingsFingerprint(settings)!==candidate.native_guard.settings_sha256)) throw failure('CANDIDATE_NATIVE_CONFIGURATION_CHANGED');
+    || settingsFingerprint(settings,release)!==candidate.native_guard.settings_sha256)) throw failure('CANDIDATE_NATIVE_CONFIGURATION_CHANGED');
   const secretNames = [...new Set(['CF_ACCESS_CLIENT_ID','CF_ACCESS_CLIENT_SECRET',
     ...settingsBindings.filter(b => b.type === 'secret_text').map(b => b.name)])];
   requireSecrets(settingsBindings, secretNames);
@@ -266,7 +267,7 @@ export async function publishFrontend({env = process.env, fetchImpl = fetch,
   };
   if(operation==='prepare' && await latestVersionId()!==version.version_id) throw failure('PREPARATION_SUPERSEDED');
   const nativeGuard = operation==='prepare'?{latest_version_id:version.version_id,inheritance_source_version_id:inheritanceSource.id,
-    settings_sha256:settingsFingerprint(await api(`${scriptPath}/settings`))}:null;
+    settings_sha256:settingsFingerprint(await api(`${scriptPath}/settings`),release)}:null;
   if (operation === 'prepare') return validateCandidate({
     schema:1, status:'prepared-awaiting-browser', repository, repository_id:1485550298,
     worker, release, version_id:version.version_id, prepared_at:new Date().toISOString(),
@@ -280,7 +281,7 @@ export async function publishFrontend({env = process.env, fetchImpl = fetch,
     const preflight=await releaseCheck({origin:publicSite,sha:priorVersions[0].release,purpose:'preflight'});
     if(preflight?.verified!==true || preflight.release!==priorVersions[0].release) throw failure('BROWSER_PREFLIGHT_FAILED');
     if(!await currentMain()) return {status:'skipped',reason:'main-moved-after-browser-preflight',release};
-    if(await latestVersionId()!==candidate.version_id || settingsFingerprint(await api(`${scriptPath}/settings`))!==candidate.native_guard.settings_sha256) throw failure('CANDIDATE_NATIVE_CONFIGURATION_CHANGED');
+    if(await latestVersionId()!==candidate.version_id || settingsFingerprint(await api(`${scriptPath}/settings`),release)!==candidate.native_guard.settings_sha256) throw failure('CANDIDATE_NATIVE_CONFIGURATION_CHANGED');
     const fresh=await currentDeployment();
     if(fresh.id!==previous.id || !sameVersions(fresh.versions,previous.versions)) throw failure('BASELINE_CHANGED_DURING_BROWSER_PREFLIGHT');
   }
@@ -360,7 +361,7 @@ export async function publishFrontend({env = process.env, fetchImpl = fetch,
     const health = await releaseCheck({origin:publicSite, sha:release, fetchImpl, purpose:'promotion'});
     if (health?.verified !== true || health.release !== release) throw failure('PUBLIC_RELEASE_NOT_VERIFIED');
     if (operation === 'promote' && !await currentMain()) throw failure('MAIN_MOVED_DURING_CONFIRMATION');
-    if(operation==='promote' && (await latestVersionId()!==candidate.version_id || settingsFingerprint(await api(`${scriptPath}/settings`))!==candidate.native_guard.settings_sha256)) throw failure('CONFIGURATION_CHANGED_DURING_CONFIRMATION');
+    if(operation==='promote' && (await latestVersionId()!==candidate.version_id || settingsFingerprint(await api(`${scriptPath}/settings`),release)!==candidate.native_guard.settings_sha256)) throw failure('CONFIGURATION_CHANGED_DURING_CONFIRMATION');
     publishStage = 'recheck-active-native';
     active = await currentDeployment();
     if (!owns(active)) throw failure('PUBLISH_SUPERSEDED');
