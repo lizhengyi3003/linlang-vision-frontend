@@ -32,7 +32,8 @@ export function createBrowserReleaseVerifier({chromium,confirm,environment=proce
   return async function verify({origin,sha,purpose='promotion'}) {
     if(origin!==ORIGIN || !SHA.test(sha||'') || !['promotion','rollback','preflight'].includes(purpose)) fail('BROWSER_TARGET_REJECTED');
     let browser,context,page,challengeSeen=false,pageErrors=0;
-    let assetChecks=[];
+    let assetChecks=[],generation=0,headerFailure=false;
+    const responseChecks=new Set();
     const deadline=now()+timeoutMs;
     const rootUrl=ORIGIN+'/?release_probe='+sha;
     const remaining=()=>Math.max(1,Math.min(20000,deadline-now()));
@@ -49,22 +50,37 @@ export function createBrowserReleaseVerifier({chromium,confirm,environment=proce
       page=await context.newPage();
       page.on('pageerror',()=>{pageErrors++;});
       page.on('response',response=>{
-        const request=response.request();
-        if(!['script','stylesheet'].includes(request.resourceType()))return;
-        const resource=new URL(response.url());
-        if(resource.origin!==ORIGIN || !resource.pathname.startsWith('/assets/'))return;
-        assetChecks.push((async()=>{
-          const url=new URL(response.url()),type=await response.headerValue('content-type')||'';
+        const observedGeneration=generation;
+        const observation=(async()=>{
+          // Observe mitigation on every response before classifying assets.
           const challenge=await response.headerValue('cf-mitigated');
-          if(challenge==='challenge'){challengeSeen=true;return false;}
-          return url.origin===ORIGIN && url.pathname.startsWith('/assets/') && response.status()===200
-            && !request.redirectedFrom() && (request.resourceType()==='stylesheet'?/^text\/css(?:;|$)/i.test(type)
-              :/^(?:application|text)\/(?:javascript|ecmascript)(?:;|$)/i.test(type));
-        })().catch(()=>false));
+          if(challenge==='challenge'){challengeSeen=true;return;}
+          const request=response.request(),kind=request.resourceType();
+          const resource=new URL(response.url());
+          if(!['script','stylesheet'].includes(kind) || resource.origin!==ORIGIN || !resource.pathname.startsWith('/assets/'))return;
+          const type=await response.headerValue('content-type')||'';
+          const valid=response.status()===200 && !request.redirectedFrom()
+            && (kind==='stylesheet'?/^text\/css(?:;|$)/i.test(type):/^(?:application|text)\/(?:javascript|ecmascript)(?:;|$)/i.test(type));
+          if(observedGeneration===generation)assetChecks.push(valid);
+        })().catch(()=>{headerFailure=true;});
+        responseChecks.add(observation);
+        observation.then(()=>responseChecks.delete(observation));
       });
+      async function drainResponses(){
+        while(responseChecks.size){
+          if(now()>=deadline)fail('BROWSER_CHECK_TIMEOUT');
+          let timer;
+          try{await Promise.race([Promise.all([...responseChecks]),new Promise((_,reject)=>{
+            timer=setTimeout(()=>reject(new Error('BROWSER_RESPONSE_TIMEOUT')),remaining());
+          })]);}finally{clearTimeout(timer);}
+        }
+        if(challengeSeen)fail('BROWSER_CHALLENGE_REJECTED');
+        if(headerFailure)fail('BROWSER_RESPONSE_NOT_VERIFIED');
+      }
       async function inspect() {
         if(now()>=deadline) fail('BROWSER_CHECK_TIMEOUT');
-        assetChecks=[];
+        await drainResponses();
+        generation++;assetChecks=[];
         const response=await page.goto(rootUrl,{waitUntil:'commit',timeout:remaining()});
         if(!response) fail('BROWSER_ROOT_NOT_VERIFIED');
         const mitigation=await response.headerValue('cf-mitigated');
@@ -78,7 +94,8 @@ export function createBrowserReleaseVerifier({chromium,confirm,environment=proce
           && [...document.querySelectorAll('link[rel=stylesheet]')].every(link=>Boolean(link.sheet)));},
           null,{timeout:remaining()});
         if(pageErrors) fail('BROWSER_PAGE_SCRIPT_ERROR');
-        const loaded=await Promise.all(assetChecks);
+        await drainResponses();
+        const loaded=assetChecks;
         if(challengeSeen)fail('BROWSER_CHALLENGE_REJECTED');
         if(loaded.length<2 || loaded.some(success=>success!==true))fail('BROWSER_ASSETS_NOT_VERIFIED');
         const value=await page.evaluate(async statusUrl=>{
@@ -108,7 +125,7 @@ export function createBrowserReleaseVerifier({chromium,confirm,environment=proce
             try { Promise.resolve(reader?.cancel()).catch(()=>{}); } catch {}
           }
         },ORIGIN+'/_service/status');
-        if(challengeSeen) fail('BROWSER_CHALLENGE_REJECTED');
+        await drainResponses();
         return checkStatus(value);
       }
       let health,last='BROWSER_CHECK_TIMEOUT';
@@ -130,8 +147,12 @@ export function createBrowserReleaseVerifier({chromium,confirm,environment=proce
         // Human review must not bless data captured before a long prompt.
         health=await inspect();
       }
-      return {verified:true,release:sha,...health,verification_method:'visible-edge-browser',
+      const result={verified:true,release:sha,...health,verification_method:'visible-edge-browser',
         operator_confirmed:purpose==='promotion',confirmed_at:new Date(now()).toISOString()};
+      await drainResponses();
+      await context.close();context=null;
+      await drainResponses();
+      return result;
     } catch(error) {
       const code=/^BROWSER_[A-Z_]+$/.test(error?.code||'')?error.code:'BROWSER_CHECK_FAILED';
       const safe=new Error(code);safe.code=code;throw safe;

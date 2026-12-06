@@ -11,10 +11,14 @@ const offline=()=>({site:'online',home:'unreachable',api:'unavailable',models:{f
 function fixture(options={}){
   let clock=1700000000000,route;const handlers={};
   const state={launches:0,gotos:0,prompts:0,contextClosed:0,browserClosed:0};
+  const emitChallenge=()=>handlers.response?.({request:()=>({resourceType:()=>options.challengeKind||'fetch',redirectedFrom:()=>null}),
+    url:()=>origin+(options.challengePath||'/_service/status'),status:()=>200,
+    headerValue:async name=>{await Promise.resolve();return name==='cf-mitigated'?'challenge':'application/json';}});
   const page={
     on(name,handler){handlers[name]=handler;},
     async goto(url){
       state.gotos++;
+      if(options.autoChallenge)emitChallenge();
       for(const [kind,media] of [['script','application/javascript'],['stylesheet','text/css']]){
         handlers.response?.({request:()=>({resourceType:()=>kind,redirectedFrom:()=>null}),
           url:()=>origin+'/assets/'+kind,status:()=>options.assetFailure?404:200,
@@ -38,7 +42,7 @@ function fixture(options={}){
   }};
   const verify=createBrowserReleaseVerifier({chromium,environment:{PATH:'safe-path',CLOUDFLARE_API_TOKEN:'fake-cf',GH_TOKEN:'fake-gh'},
     now:()=>clock,sleep:async ms=>{clock+=ms;},timeoutMs:60000,intervalMs:20000,
-    confirm:async()=>{state.prompts++;return options.confirmed!==false;}});
+    confirm:async()=>{state.prompts++;if(options.challengeDuringConfirm)emitChallenge();return options.confirmed!==false;}});
   return {state,verify,route:()=>route};
 }
 test('visible installed Edge requires explicit human confirmation and accepts HOME offline',async()=>{
@@ -86,4 +90,16 @@ test('local controller rejects wrong source SHA, mixed WIP and wrong origin',()=
   for(const get of [git('b'.repeat(40)),git(sha,' M src/App.vue'),git(sha,'','https://training.invalid/repo')]){
     assert.throws(()=>requireCleanRelease(sha,{git:get}),/LOCAL_CHECKOUT_NOT_EXACT_CLEAN_RELEASE/);
   }
+});
+
+
+test('automatic fetch, favicon, image and font challenges are observed before filtering assets',async()=>{
+  for(const [kind,path] of [['fetch','/_service/status'],['image','/favicon.ico'],['image','/assets/icon.png'],['font','/assets/font.woff2']]){
+    const f=fixture({autoChallenge:true,challengeKind:kind,challengePath:path});
+    await assert.rejects(f.verify({origin,sha}),/BROWSER_CHALLENGE_REJECTED/);assert.equal(f.state.prompts,0);
+  }
+});
+test('a challenge arriving during human review cannot be hidden by a later normal explicit probe',async()=>{
+  const f=fixture({challengeDuringConfirm:true});await assert.rejects(f.verify({origin,sha}),/BROWSER_CHALLENGE_REJECTED/);
+  assert.equal(f.state.prompts,1);assert.equal(f.state.gotos,1);assert.equal(f.state.contextClosed,1);
 });
