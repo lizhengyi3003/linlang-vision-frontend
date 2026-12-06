@@ -30,6 +30,8 @@ const question = ref('')
 const error = ref('')
 const busy = ref(false)
 const attaching = ref(false)
+let composing = false
+let imeEnterHeld = false
 const attachment = ref<Attachment | null>(null)
 const pending = ref('')
 const scrollArea = ref<HTMLElement | null>(null)
@@ -171,6 +173,27 @@ function startNew() {
   attachment.value = null
   error.value = ''
 }
+function startComposerComposition() {
+  composing = true
+  imeEnterHeld = false
+}
+function endComposerComposition() { composing = false }
+function resetComposerComposition() { composing = false; imeEnterHeld = false }
+function composerKeyup(event: KeyboardEvent) {
+  if (event.key === 'Enter') imeEnterHeld = false
+}
+function composerKeydown(event: KeyboardEvent) {
+  if (event.key !== 'Enter' || event.defaultPrevented) return
+  if (composing || event.isComposing || event.keyCode === 229) {
+    // Candidate confirmation owns this physical Enter until keyup, including
+    // a second keydown delivered after compositionend with cleared IME flags.
+    imeEnterHeld = true
+    return
+  }
+  if (imeEnterHeld || event.shiftKey || event.altKey || event.metaKey) return
+  event.preventDefault()
+  if (!event.repeat) void send()
+}
 async function send() {
   const text = question.value.trim()
   if (!text || busy.value || attaching.value || !ensureAvailable()) return
@@ -244,7 +267,8 @@ async function send() {
         <div v-if="attachment" class="attachment"><FileImage :size="15" /><span>{{ attachment.name }}</span>
           <button class="icon-button" type="button" title="移除图片" :disabled="busy" @click="attachment = null"><X :size="15" /></button></div>
         <textarea v-model="question" aria-label="输入问题" placeholder="输入你的问题…" rows="2" maxlength="2000" :disabled="busy"
-          @keydown.ctrl.enter.prevent="send" />
+          @keydown="composerKeydown" @keyup="composerKeyup" @compositionstart="startComposerComposition"
+          @compositionend="endComposerComposition" @blur="resetComposerComposition" />
         <div class="composer-actions">
           <label v-if="props.canAttach" class="button upload-button" :class="{ disabled: busy || attaching }"><Paperclip :size="16" />上传图片
             <input type="file" accept="image/jpeg,image/png" :disabled="busy || attaching" @change="upload" />

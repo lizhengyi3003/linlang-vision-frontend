@@ -355,6 +355,101 @@ test('Assistant preserves a cancelled chat draft and displays server public-mode
   } finally {mounted?.unmount(); env.restore();}
 });
 
+function composerEvent(options = {}, type = 'keydown') {
+  const event = new Event(type, {cancelable: true});
+  for (const [name, value] of Object.entries({key: 'Enter', keyCode: 13, isComposing: false, shiftKey: false, ctrlKey: false, altKey: false, metaKey: false, repeat: false, ...options})) {
+    Object.defineProperty(event, name, {value});
+  }
+  return event;
+}
+function keyboardFixture(path, init) {
+  if (path === '/_service/status') return json(ready());
+  if (path === '/api/chat') return init.method === 'POST'
+    ? json({id: 'keyboard-fixture-chat', question: JSON.parse(init.body).question, answer: 'Mock response only', results: [], created_at: 1000})
+    : json([]);
+  return json({configured: true, source: 'account', provider: 'dsh', label: 'Fixture', model: 'fixture', base_url: 'https://example.invalid/v1', api_key_set: true});
+}
+const keyboardWrites = env => env.calls.filter(call => call.path === '/api/chat' && call.init.method === 'POST');
+
+test('assistant plain Enter sends exactly once through the existing send path', async () => {
+  const env = environment(keyboardFixture); let mounted;
+  try {
+    const loaded = await modules(); authorize(loaded.api); mounted = mount(await loaded.component('Assistant.vue'), {canAttach: false, canCapture: false}); await flush();
+    mounted.state.question = '  合成键盘测试  '; const event = composerEvent(); mounted.state.composerKeydown(event); await flush();
+    assert.equal(event.defaultPrevented, true); assert.equal(keyboardWrites(env).length, 1);
+    assert.equal(JSON.parse(keyboardWrites(env)[0].init.body).question, '合成键盘测试'); assert.equal(mounted.state.question, ''); assert.equal(mounted.state.thread.length, 1);
+  } finally {mounted?.unmount(); env.restore();}
+});
+
+test('assistant Shift+Enter preserves native newline and Ctrl+Enter remains compatible', async () => {
+  const env = environment(keyboardFixture); let mounted;
+  try {
+    const loaded = await modules(); authorize(loaded.api); mounted = mount(await loaded.component('Assistant.vue'), {canAttach: false, canCapture: false}); await flush();
+    mounted.state.question = '第一行';
+    for (const options of [{shiftKey: true}, {shiftKey: true, ctrlKey: true}]) {
+      const event = composerEvent(options); mounted.state.composerKeydown(event); await flush();
+      assert.equal(event.defaultPrevented, false); assert.equal(keyboardWrites(env).length, 0); assert.equal(mounted.state.question, '第一行');
+    }
+    const ctrl = composerEvent({ctrlKey: true}); mounted.state.composerKeydown(ctrl); await flush();
+    assert.equal(ctrl.defaultPrevented, true); assert.equal(keyboardWrites(env).length, 1);
+  } finally {mounted?.unmount(); env.restore();}
+});
+
+test('assistant IME confirmation Enter is not sent before or just after compositionend until keyup', async () => {
+  const env = environment(keyboardFixture); let mounted;
+  try {
+    const loaded = await modules(); authorize(loaded.api); mounted = mount(await loaded.component('Assistant.vue'), {canAttach: false, canCapture: false}); await flush();
+    mounted.state.question = '中文候选'; mounted.state.startComposerComposition();
+    const confirming = composerEvent(); mounted.state.composerKeydown(confirming); mounted.state.endComposerComposition();
+    const samePress = composerEvent(); mounted.state.composerKeydown(samePress); await flush();
+    assert.equal(confirming.defaultPrevented, false); assert.equal(samePress.defaultPrevented, false); assert.equal(keyboardWrites(env).length, 0);
+    mounted.state.composerKeyup(composerEvent({}, 'keyup'));
+    mounted.state.composerKeydown(composerEvent()); await flush(); assert.equal(keyboardWrites(env).length, 1);
+  } finally {mounted?.unmount(); env.restore();}
+});
+
+test('assistant respects native composing/keyCode229 signals and clears cancelled composition on blur', async () => {
+  const env = environment(keyboardFixture); let mounted;
+  try {
+    const loaded = await modules(); authorize(loaded.api); mounted = mount(await loaded.component('Assistant.vue'), {canAttach: false, canCapture: false}); await flush();
+    mounted.state.question = '尚未确认';
+    for (const options of [{isComposing: true}, {keyCode: 229}]) {
+      const event = composerEvent(options); mounted.state.composerKeydown(event); await flush();
+      assert.equal(event.defaultPrevented, false); assert.equal(keyboardWrites(env).length, 0);
+      mounted.state.composerKeyup(composerEvent({}, 'keyup'));
+    }
+    mounted.state.startComposerComposition(); mounted.state.resetComposerComposition();
+    mounted.state.composerKeydown(composerEvent()); await flush(); assert.equal(keyboardWrites(env).length, 1);
+  } finally {mounted?.unmount(); env.restore();}
+});
+
+test('assistant keyboard keeps busy, empty, attachment, offline and forbidden guards without chat writes', async () => {
+  for (const condition of ['busy', 'empty', 'attaching', 'offline', 'forbidden']) {
+    const env = environment(keyboardFixture); let mounted;
+    try {
+      const loaded = await modules(); authorize(loaded.api); mounted = mount(await loaded.component('Assistant.vue'), {canAttach: false, canCapture: false}); await flush();
+      mounted.state.question = condition === 'empty' ? '  \n ' : '保留草稿';
+      if (condition === 'busy') mounted.state.busy = true;
+      if (condition === 'attaching') mounted.state.attaching = true;
+      if (condition === 'offline') loaded.api.connection.phase = 'offline';
+      if (condition === 'forbidden') loaded.api.setAuthentication('forbidden');
+      const draft = mounted.state.question; const event = composerEvent(); mounted.state.composerKeydown(event); await flush();
+      assert.equal(event.defaultPrevented, true, condition); assert.equal(keyboardWrites(env).length, 0, condition); assert.equal(mounted.state.question, draft, condition);
+    } finally {mounted?.unmount(); env.restore();}
+  }
+});
+
+test('assistant held Enter never automatically replays a failed question', async () => {
+  const env = environment((path, init) => path === '/api/chat' && init.method === 'POST' ? json({detail: 'Mock unavailable model'}, 503) : keyboardFixture(path, init)); let mounted;
+  try {
+    const loaded = await modules(); authorize(loaded.api); mounted = mount(await loaded.component('Assistant.vue'), {canAttach: false, canCapture: false}); await flush();
+    mounted.state.question = '不要自动重试'; mounted.state.composerKeydown(composerEvent()); await flush();
+    assert.equal(keyboardWrites(env).length, 1); assert.equal(mounted.state.busy, false); assert.equal(mounted.state.question, '不要自动重试');
+    const repeated = composerEvent({repeat: true}); mounted.state.composerKeydown(repeated); await flush();
+    assert.equal(repeated.defaultPrevented, true); assert.equal(keyboardWrites(env).length, 1); assert.equal(mounted.state.question, '不要自动重试');
+  } finally {mounted?.unmount(); env.restore();}
+});
+
 test('the real initial template renders a public shell without waiting for any API', async () => {
   const env = environment(() => new Promise(() => {}));
   try {
