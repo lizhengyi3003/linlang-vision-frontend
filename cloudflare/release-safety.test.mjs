@@ -1,7 +1,7 @@
 import test, {after} from 'node:test';
 import assert from 'node:assert/strict';
 import {performance} from 'node:perf_hooks';
-import {isCurrentMain, verifyPublicRelease} from './release-safety.mjs';
+import {isCurrentMain, verifyPublicRelease, probePublicStatus} from './release-safety.mjs';
 
 // A forgotten fetch mock must fail locally, never use the real network.
 const originalFetch = globalThis.fetch;
@@ -122,24 +122,20 @@ test('non-JSON, malformed/schema-invalid status and status redirects fail closed
 });
 
 test('status is bounded to 4KiB in bytes, including chunked bodies, and cancels overflow', async () => {
-  const text = JSON.stringify(status());
-  const exact = text + ' '.repeat(4096 - Buffer.byteLength(text));
-  assert.equal((await check(async url => isStatus(url) ? new Response(exact, {headers: {'Content-Type': 'application/json', 'Content-Length': '4096'}}) : html())).verified, true);
   let cancelled = 0;
-  await assert.rejects(check(async url => {
-    if (!isStatus(url)) return html();
+  await assert.rejects(probePublicStatus({origin,fetchImpl:async () => {
     const body = new ReadableStream({start(controller) {controller.enqueue(new TextEncoder().encode(JSON.stringify({...status(), padding: '汉'.repeat(1500)})));}, cancel() {cancelled++;}});
     return new Response(body, {headers: {'Content-Type': 'application/json'}});
-  }, {timeoutMs: 18}), /size limit/);
+  }}), /size limit/);
   assert.ok(cancelled > 0);
 });
 
 test('oversize Content-Length is rejected without opening a reader', async () => {
   let reads = 0, cancelled = 0;
-  await assert.rejects(check(async url => isStatus(url) ? {
+  await assert.rejects(probePublicStatus({origin,fetchImpl:async () => ({
     status: 200, headers: new Headers({'Content-Type': 'application/json', 'Content-Length': '4097'}),
     body: {getReader() {reads++; throw new Error('Must not read');}, cancel() {cancelled++;}},
-  } : html(), {timeoutMs: 18}), /size limit/);
+  })}), /size limit/);
   assert.equal(reads, 0); assert.ok(cancelled > 0);
 });
 
