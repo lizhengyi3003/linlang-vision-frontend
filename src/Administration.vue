@@ -1,13 +1,21 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { ClipboardList, Plus, ShieldCheck, UsersRound, X } from 'lucide-vue-next'
 import { api, errorText, formatTime, json } from './api'
 
 interface Role { id: string; name: string; permissions: string[]; preset: boolean }
 interface Account { id: string; username: string; role_id: string; enabled: boolean }
 interface Audit { id: string; actor: string; action: string; target: string; created_at: number }
-const props = defineProps<{ audit: boolean; canAccounts: boolean; canRoles: boolean }>()
+const props = defineProps<{ audit: boolean; canAccounts: boolean; canRoles: boolean; currentUserId: string }>()
 const accounts = ref<Account[]>([])
+const accountsLoaded = ref(false)
+const accountFilters = reactive({ username: '', role_id: '', state: '' })
+const appliedAccountFilters = reactive({ ...accountFilters })
+const filteredAccounts = computed(() => accounts.value.filter(row =>
+  (!appliedAccountFilters.username || row.username.toLowerCase().includes(appliedAccountFilters.username))
+  && (!appliedAccountFilters.role_id || row.role_id === appliedAccountFilters.role_id)
+  && (!appliedAccountFilters.state || row.enabled === (appliedAccountFilters.state === 'enabled')),
+))
 const roles = ref<Role[]>([])
 const permissions = ref<Record<string, string>>({})
 const audits = ref<Audit[]>([])
@@ -16,6 +24,7 @@ const busy = ref(false)
 const mode = ref<'account' | 'role' | null>(null)
 const accountForm = reactive({ id: '', username: '', password: '', role_id: 'operator', enabled: true })
 const roleForm = reactive({ id: '', name: '', permissions: [] as string[] })
+const editingSelf = computed(() => mode.value === 'account' && accountForm.id === props.currentUserId)
 const auditLabels: Record<string, string> = {
   'account.login': '登录', 'account.logout': '退出登录', 'account.create': '创建账号',
   'account.update': '更新账号', 'account.bootstrap': '初始化管理员', 'role.create': '创建角色',
@@ -35,13 +44,23 @@ async function load() {
       const values = await api<{ roles: Role[]; permissions: Record<string, string> }>('/api/roles')
       roles.value = values.roles
       permissions.value = values.permissions
-      if (props.canAccounts) accounts.value = await api<Account[]>('/api/accounts')
+      if (props.canAccounts) {
+        accounts.value = await api<Account[]>('/api/accounts')
+        accountsLoaded.value = true
+      }
     }
   } catch (err) { error.value = errorText(err) }
 }
 onMounted(load)
 watch(() => [props.audit, props.canAccounts, props.canRoles], () => { mode.value = null; void load() })
 
+function filterAccounts() {
+  Object.assign(appliedAccountFilters, accountFilters, { username: accountFilters.username.trim().toLowerCase() })
+}
+function resetAccountFilters() {
+  Object.assign(accountFilters, { username: '', role_id: '', state: '' })
+  filterAccounts()
+}
 function editAccount(row?: Account) {
   Object.assign(accountForm, row ?? { id: '', username: '', role_id: 'operator', enabled: true })
   accountForm.password = ''
@@ -55,6 +74,10 @@ function editRole(row?: Role) {
   mode.value = 'role'
 }
 async function save() {
+  if (editingSelf.value && !accountForm.enabled) {
+    error.value = '不能停用当前登录账号'
+    return
+  }
   busy.value = true
   error.value = ''
   try {
@@ -92,8 +115,20 @@ async function save() {
     <section v-if="canAccounts" class="card">
       <div class="section-head"><div class="section-title"><UsersRound :size="18" /><h2>账号</h2></div>
         <button class="button primary" type="button" @click="editAccount()"><Plus :size="16" />新建账号</button></div>
-      <div class="table-scroll"><table><thead><tr><th>用户名</th><th>角色</th><th>状态</th><th>操作</th></tr></thead>
-        <tbody><tr v-for="row in accounts" :key="row.id"><td><strong>{{ row.username }}</strong></td>
+      <form class="filters" role="search" aria-label="筛选账号" @submit.prevent="filterAccounts">
+        <label>用户名关键字<input v-model="accountFilters.username" type="search" maxlength="48" placeholder="按用户名搜索" /></label>
+        <label>角色筛选<select v-model="accountFilters.role_id" aria-label="角色筛选"><option value="">全部角色</option>
+          <option v-for="role in roles" :key="role.id" :value="role.id">{{ role.name }}</option></select></label>
+        <label>启用状态<select v-model="accountFilters.state" aria-label="启用状态"><option value="">全部状态</option>
+          <option value="enabled">启用</option><option value="disabled">停用</option></select></label>
+        <button class="button primary" type="submit">筛选</button>
+        <button class="button" type="button" @click="resetAccountFilters">重置筛选</button>
+      </form>
+      <p v-if="accountsLoaded" class="dim" role="status">显示 {{ filteredAccounts.length }} / {{ accounts.length }} 个账号</p>
+      <div v-if="accountsLoaded && !filteredAccounts.length" class="empty">暂无符合筛选条件的账号</div>
+      <div v-else class="table-scroll"><table><thead><tr><th>账号 ID</th><th>用户名</th><th>角色</th><th>状态</th><th>操作</th></tr></thead>
+        <tbody><tr v-for="row in filteredAccounts" :key="row.id"><td class="mono">{{ row.id }}</td>
+          <td><strong>{{ row.username }}</strong><span v-if="row.id === currentUserId" class="secondary">当前账号</span></td>
           <td>{{ roles.find(role => role.id === row.role_id)?.name }}</td><td><span class="status-tag" :class="row.enabled ? 'good' : 'muted'">{{ row.enabled ? '启用' : '停用' }}</span></td>
           <td><button class="text-button" type="button" @click="editAccount(row)">编辑</button></td></tr></tbody></table></div>
     </section>
@@ -116,7 +151,9 @@ async function save() {
           <label>密码<input v-model="accountForm.password" type="password" autocomplete="new-password" minlength="10" maxlength="128"
             :required="!accountForm.id" :placeholder="accountForm.id ? '留空则保留当前密码' : '至少 10 个字符'" /></label>
           <label>角色<select v-model="accountForm.role_id" required><option v-for="role in roles" :key="role.id" :value="role.id">{{ role.name }}</option></select></label>
-          <label class="check"><input v-model="accountForm.enabled" type="checkbox" />启用账号</label>
+          <label class="check"><input v-model="accountForm.enabled" type="checkbox" :disabled="editingSelf"
+            :aria-describedby="editingSelf ? 'current-account-help' : undefined" />启用账号</label>
+          <p v-if="editingSelf" id="current-account-help" class="dim" role="note">不能停用当前登录账号，仍可在这里修改自己的密码。</p>
         </template>
         <template v-else>
           <label>角色名称<input v-model.trim="roleForm.name" maxlength="32" required /></label>
