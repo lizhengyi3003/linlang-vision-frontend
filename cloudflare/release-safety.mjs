@@ -24,6 +24,7 @@ function checkResponse(response, expectedUrl) {
   if (!response || !Number.isInteger(response.status) || typeof response.headers?.get !== 'function') throw new SafetyError('Invalid HTTP response');
   if (response.redirected || (response.status >= 300 && response.status < 400)) throw new SafetyError('Redirects are not allowed');
   if (response.url && response.url !== expectedUrl) throw new SafetyError('Unexpected response URL');
+  if (response.headers.get('cf-mitigated') === 'challenge') throw new SafetyError('Cloudflare challenge is not a healthy release');
   if (response.status !== 200) throw new SafetyError('Expected HTTP 200');
 }
 function mediaType(response) { return (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase(); }
@@ -100,7 +101,7 @@ async function boundedJson(response, signal, limit) {
     try { reader.releaseLock(); } catch { /* A timed-out read can still be pending. */ }
   }
 }
-function validStatus(value) {
+export function validStatus(value) {
   const record = v => v !== null && typeof v === 'object' && !Array.isArray(v);
   return record(value) && value.site === 'online'
     && ['reachable', 'unreachable', 'unknown'].includes(value.home)

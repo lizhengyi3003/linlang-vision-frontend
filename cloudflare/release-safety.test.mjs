@@ -175,3 +175,11 @@ test('a response arriving after the deadline is cancelled rather than consumed',
   await new Promise(resolve => setTimeout(resolve, 55));
   assert.ok(cancelled > 0);
 });
+
+
+test('challenge markers reject even a release-looking HTTP 200 page', async()=>{
+  const sha='a'.repeat(40);
+  await assert.rejects(verifyPublicRelease({origin:'https://vision.feichuan.ltd',sha,timeoutMs:20,intervalMs:2,
+    fetchImpl:async()=>new Response('<html>challenge</html>',{headers:{'content-type':'text/html',
+      'x-class-release':sha,'content-security-policy':"default-src 'self'",'cf-mitigated':'challenge'}})}),/challenge/i);
+});
