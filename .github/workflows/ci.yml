@@ -40,9 +40,11 @@ jobs:
       - name: Test offline and recovery behavior
         run: node --test tests/offline.test.mjs
       - name: Test gateway and native release safety
-        run: node --test cloudflare/worker.test.mjs cloudflare/release-safety.test.mjs cloudflare/publish.test.mjs
+        run: node --test cloudflare/*.test.mjs
       - name: Typecheck and build
         run: npm run build
+      - name: Bind dist to this exact build attempt
+        run: node cloudflare/stamp-build.mjs
       - name: Upload frontend build
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

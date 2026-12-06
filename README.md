@@ -88,21 +88,23 @@ tests/offline.test.mjs  离线、认证、取消、恢复及预览限频测试
 
 ## CI 与发布交接
 
-构建工作流名称固定为 **Frontend CI**。受信的 main push、同仓库面向 main 的 PR 以及 main 上手动触发会执行锁定安装、20 项针对性测试与类型检查/构建；fork PR 不执行本工作流。第三方 Actions 均固定到完整 commit SHA。
+构建工作流名称固定为 **Frontend CI**。受信的 main push、同仓库面向 main 的 PR 以及 main 上手动触发会执行锁定安装、离线恢复、发布安全测试与类型检查/构建；fork PR 不执行本工作流。第三方 Actions 均固定到完整 commit SHA。
 
 全部检查成功后上传 `dist/`，制品名称固定为 **frontend-dist**，保留 **7 天**。制品根包含 `index.html` 和 `assets/`，不包含后端、模型、凭据或 `node_modules`。
 
 发布链为用户自有 `lizhengyi3003/linlang-vision-frontend` 的 **Frontend CI → Deploy Cloudflare**。部署工作流独立验证本仓库、main、成功结论和确切 `head_sha`，仅消费对应成功 CI run 的 `frontend-dist` 制品；PR 产生的成功制品不构成生产发布授权。构建 CI 不使用生产 Secrets，也不包含发布步骤。
 
-前后端仓库当前均为用户自有 **private** 仓库（后端为 `lizhengyi3003/linlang-vision-backend`）。旧训练平台仓库仅作保留来源，不参与推送或 Cloudflare 构建。根据部署负责人交接，实际发布使用 GitHub Actions，Cloudflare 原生 Workers Builds 连接为 `[]`，无训练仓库关联，也没有第二条原生 Git 自动发布入口。本次文档任务不变更仓库可见性或部署关联。
+本分支将 Deploy Cloudflare 收紧为 **仅上传未部署的候选 version**：绑定源 dist 的完整 attempt、artifact digest 和文件树，再由本机受信控制器完成原生核对、可见 Edge 检查与人工确认。绿色准备 job 不代表生产已切流或已健康。共享 BFM 保持原状，challenge 一律不能作为成功。完整操作及故障边界见 [发布门禁说明](cloudflare/RELEASE_GATE.md)。
 
-前端部署仅使用 GitHub Secret `CLOUDFLARE_API_TOKEN`，权限限定为指定 Cloudflare 账户的 **Workers Scripts Write**；GitHub vars 为 `ACCOUNT_ID`、`WORKER_NAME`。此发布身份到期日为 **2027-12-06**，应在到期前轮换。不向此工作流放入模型 API key、Access service token 值、DNS 或账单权限。
+前后端仓库已于 2026-12-06 完成用户自有 **public** 可见性设置（后端为 `lizhengyi3003/linlang-vision-backend`）。旧训练平台仓库仅作保留来源，不参与推送或 Cloudflare 构建。根据部署负责人交接，实际发布使用 GitHub Actions，Cloudflare 原生 Workers Builds 连接为 `[]`，无训练仓库关联，也没有第二条原生 Git 自动发布入口。本次文档任务不变更仓库可见性或部署关联。
+
+前端部署仅使用 GitHub Secret `CLOUDFLARE_API_TOKEN`，权限限定为指定 Cloudflare 账户的 **Workers Scripts Write**；GitHub vars 为 `CLOUDFLARE_ACCOUNT_ID`、`CLOUDFLARE_WORKER_NAME`、`PUBLIC_SITE_URL`。此发布身份到期日为 **2027-12-06**，应在到期前轮换。不向此工作流放入模型 API key、Access service token 值、DNS 或账单权限。
 
 部署负责人提供的 2026-12-06 成功记录如下；这些属于交接证据，本次浏览器 QA 不重复执行发布：
 
 | 项目 | 已交接标识 |
 | --- | --- |
-| main 源码 SHA | `eeb63ba6bbc181096cdb24abc0fd1eb4b149e8ea` |
+| 当时已验收在服源码 SHA | `eeb63ba6bbc181096cdb24abc0fd1eb4b149e8ea` |
 | Frontend CI run | `47629548083`，success |
 | Deploy Cloudflare run | `47629585033`，success |
 | GitHub 构建制品 | `frontend-dist`，195270 字节；HTML 经 LF 归一化 |
