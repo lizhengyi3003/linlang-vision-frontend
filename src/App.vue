@@ -298,7 +298,7 @@ onBeforeUnmount(() => {
         <Assistant :key="'assistant:' + identityVersion" v-else-if="current?.id === 'assistant'" :can-attach="can('subjects.read')"
           :can-capture="can('camera.read')" :camera-state="camera?.state" :preferred-mode="camera?.mode" />
         <Administration :key="'admin:' + identityVersion + ':' + connection.refreshVersion" v-else-if="current?.id === 'administration' || current?.id === 'audit'"
-          :audit="current.id === 'audit'" :can-accounts="can('accounts.manage')" :can-roles="can('roles.manage')" />
+          :audit="current.id === 'audit'" :can-accounts="can('accounts.manage')" :can-roles="can('roles.manage')" :current-user-id="user.id" />
         <div v-else class="empty card">当前账号尚未分配工作台权限</div>
       </div></div>
       </main>

@@ -87,8 +87,9 @@ async function modules() {
   const apiURL = moduleURL(readFileSync(resolve(root, 'src/api.ts'), 'utf8'));
   const api = await import(apiURL);
   const cameraURL = moduleURL(readFileSync(resolve(root, 'src/camera.ts'), 'utf8'), apiURL);
-  return {api, cameraURL, async component(name, template = false) {
-    const source = readFileSync(resolve(root, 'src', name), 'utf8');
+  return {api, cameraURL, async component(name, template = false, serverSetup = '') {
+    const original = readFileSync(resolve(root, 'src', name), 'utf8');
+    const source = serverSetup ? original.replace('</script>', serverSetup + '\n</script>') : original;
     const {descriptor} = parse(source, {filename: name});
     const compiled = compileScript(descriptor, {id: 'test-' + ++serial, inlineTemplate: template});
     const component = (await import(moduleURL(compiled.content, apiURL, cameraURL))).default;
@@ -380,4 +381,86 @@ test('malformed realtime numbers are rejected before they reach dashboard render
     const source = env.events[0]; source.message({camera: {state: 'online', size: [1280, 720], fps: 'not-a-number', detections: [], faces: []}});
     assert.equal(source.closed, true); assert.equal(loaded.api.connection.lastEventAt, 0); assert.match(loaded.api.connection.notice, /格式异常/);
   } finally {mounted?.unmount(); env.restore();}
+});
+
+const accountRows = () => [
+  {id: 'self-account', username: 'admin', role_id: 'administrator', enabled: true},
+  {id: 'operator-a', username: 'Alice', role_id: 'operator', enabled: true},
+  {id: 'operator-b', username: 'alicia', role_id: 'operator', enabled: false},
+  {id: 'custom-account', username: 'ALICE_cargo', role_id: 'custom-reviewer', enabled: true},
+];
+const accountRoles = () => ({roles: [
+  {id: 'administrator', name: '管理员', permissions: [], preset: true},
+  {id: 'operator', name: '普通关员', permissions: [], preset: true},
+  {id: 'custom-reviewer', name: '自定义复核员', permissions: ['alerts.read'], preset: false},
+], permissions: {'alerts.read': '查看告警'}});
+const accountProps = {audit: false, canAccounts: true, canRoles: true, currentUserId: 'self-account'};
+
+test('account filters combine username, dynamic role and enabled state locally; reset restores all rows', async () => {
+  const env = environment(path => path === '/api/roles' ? json(accountRoles()) : json(accountRows())); let mounted;
+  try {
+    const loaded = await modules(); authorize(loaded.api); mounted = mount(await loaded.component('Administration.vue'), accountProps); await flush();
+    const state = mounted.state; assert.equal(state.filteredAccounts.length, 4); const requests = env.calls.length;
+    Object.assign(state.accountFilters, {username: '  ALI  ', role_id: '', state: ''}); state.filterAccounts();
+    assert.deepEqual(state.filteredAccounts.map(row => row.id), ['operator-a', 'operator-b', 'custom-account']);
+    state.accountFilters.role_id = 'custom-reviewer'; state.filterAccounts();
+    assert.deepEqual(state.filteredAccounts.map(row => row.id), ['custom-account']);
+    Object.assign(state.accountFilters, {role_id: 'operator', state: 'disabled'}); state.filterAccounts();
+    assert.deepEqual(state.filteredAccounts.map(row => row.id), ['operator-b']);
+    state.accountFilters.state = 'enabled'; state.filterAccounts(); assert.deepEqual(state.filteredAccounts.map(row => row.id), ['operator-a']);
+    state.accountFilters.username = 'not-present'; state.filterAccounts(); assert.equal(state.filteredAccounts.length, 0);
+    state.resetAccountFilters(); assert.deepEqual({...state.accountFilters}, {username: '', role_id: '', state: ''}); assert.equal(state.filteredAccounts.length, 4);
+    assert.equal(env.calls.length, requests, 'local filtering and reset must not refetch or write accounts');
+  } finally {mounted?.unmount(); env.restore();}
+});
+
+test('current account cannot be disabled even by bypassing the checkbox; editing remains open', async () => {
+  const env = environment(path => path === '/api/roles' ? json(accountRoles()) : json(accountRows())); let mounted;
+  try {
+    const loaded = await modules(); authorize(loaded.api); mounted = mount(await loaded.component('Administration.vue'), accountProps); await flush();
+    mounted.state.editAccount(mounted.state.accounts[0]); assert.equal(mounted.state.editingSelf, true);
+    mounted.state.accountForm.enabled = false; await mounted.state.save();
+    assert.equal(mounted.state.error, '不能停用当前登录账号'); assert.equal(mounted.state.mode, 'account'); assert.equal(mounted.state.busy, false);
+    assert.equal(env.calls.filter(call => call.init.method === 'PUT').length, 0);
+  } finally {mounted?.unmount(); env.restore();}
+});
+
+test('current account password changes and disabling another account remain allowed', async () => {
+  const env = environment((path, init) => init.method === 'PUT' ? json({ok: true}) : path === '/api/roles' ? json(accountRoles()) : json(accountRows())); let mounted;
+  try {
+    const loaded = await modules(); authorize(loaded.api); mounted = mount(await loaded.component('Administration.vue'), accountProps); await flush();
+    mounted.state.editAccount(mounted.state.accounts[0]); mounted.state.accountForm.password = 'fictional-new-password'; await mounted.state.save();
+    let writes = env.calls.filter(call => call.init.method === 'PUT'); assert.equal(writes.length, 1); assert.equal(writes[0].path, '/api/accounts/self-account');
+    assert.equal(JSON.parse(writes[0].init.body).password, 'fictional-new-password'); assert.equal(JSON.parse(writes[0].init.body).enabled, true);
+    assert.equal(mounted.state.accountForm.password, ''); assert.equal(mounted.state.mode, null);
+    mounted.state.editAccount(mounted.state.accounts[1]); assert.equal(mounted.state.editingSelf, false); mounted.state.accountForm.enabled = false; await mounted.state.save();
+    writes = env.calls.filter(call => call.init.method === 'PUT'); assert.equal(writes.length, 2); assert.equal(writes[1].path, '/api/accounts/operator-a'); assert.equal(JSON.parse(writes[1].init.body).enabled, false);
+  } finally {mounted?.unmount(); env.restore();}
+});
+
+test('account save shows backend self-disable 409 detail and preserves authentication', async () => {
+  const env = environment((path, init) => init.method === 'PUT' ? json({detail: '不能停用当前登录账号'}, 409) : path === '/api/roles' ? json(accountRoles()) : json(accountRows())); let mounted;
+  try {
+    const loaded = await modules(); authorize(loaded.api); mounted = mount(await loaded.component('Administration.vue'), accountProps); await flush();
+    mounted.state.editAccount(mounted.state.accounts[1]); mounted.state.accountForm.enabled = false; await mounted.state.save();
+    assert.equal(mounted.state.error, '不能停用当前登录账号'); assert.equal(mounted.state.mode, 'account'); assert.equal(loaded.api.connection.auth, 'authenticated');
+    assert.equal(env.calls.filter(call => call.init.method === 'PUT').length, 1);
+  } finally {mounted?.unmount(); env.restore();}
+});
+
+test('real account template shows IDs, dynamic role filters and self-disable help without blocking the password input', async () => {
+  const env = environment(path => path === '/api/roles' ? json(accountRoles()) : json(accountRows()));
+  try {
+    const loaded = await modules(); authorize(loaded.api);
+    const Administration = await loaded.component('Administration.vue', true, `
+      import {onServerPrefetch} from 'vue'
+      onServerPrefetch(async () => { await load(); editAccount(accounts.value[0]); })
+    `);
+    const html = await renderToString(Vue.createSSRApp(Administration, accountProps));
+    assert.match(html, /账号 ID/); assert.match(html, /self-account/); assert.match(html, /当前账号/); assert.match(html, /自定义复核员/);
+    assert.match(html, /筛选账号/); assert.match(html, /重置筛选/); assert.match(html, /aria-label="角色筛选"/); assert.match(html, /aria-label="启用状态"/);
+    assert.match(html, /仍可在这里修改自己的密码/); assert.doesNotMatch(html, /创建时间/);
+    const checkbox = html.match(/<input\b[^>]*type="checkbox"[^>]*>/)[0]; assert.match(checkbox, /disabled/); assert.match(checkbox, /aria-describedby="current-account-help"/);
+    const password = html.match(/<input\b[^>]*type="password"[^>]*>/)[0]; assert.doesNotMatch(password, /disabled/);
+  } finally {env.restore();}
 });
