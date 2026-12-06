@@ -138,7 +138,7 @@ function fixture(options = {}) {
         if (options.failRollback) throw new Error('Restore failed');
         state.active = {id:ids.restored,...body};
       }
-      return response(state.active);
+      return response({id:state.active.id});
     }
     throw new Error(`Unexpected mock request ${method} ${p}`);
   };
@@ -182,7 +182,7 @@ test('diagnostics retain only API method path HTTP status and numeric codes, nev
   });
 });
 
-test('successful release uses two main checks, inactive version upload and explicit native deployment', async () => {
+test('ID-only create acknowledgements are verified through full native GETs with two main checks and inactive version upload', async () => {
   const f = fixture({bucket:true}); const report = await f.run();
   assert.equal(report.status,'verified'); assert.equal(report.public_health.home,'unreachable');
   assert.equal(f.state.mainChecks,2); assert.equal(f.state.deploymentPosts.length,1); assert.equal(f.state.assetUploads,1);

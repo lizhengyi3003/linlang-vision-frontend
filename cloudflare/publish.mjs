@@ -58,6 +58,12 @@ function nativeDeployment(value) {
     || Math.abs(versions.reduce((n, v) => n + v.percentage, 0) - 100) > 0.000001) throw failure('INVALID_NATIVE_PERCENTAGE');
   return {id:value.id, strategy:'percentage', versions, annotations:value.annotations || {}};
 }
+function deploymentAcknowledgement(value) {
+  // Create returns an acknowledgement, not the full GET deployment schema.
+  // Strategy, versions and ownership must be verified from the separate GET.
+  if (!uuidPattern.test(value?.id || '')) throw failure('INVALID_DEPLOYMENT_ACK');
+  return value.id;
+}
 function sameVersions(a, b) {
   const canonical = values => JSON.stringify([...values].sort((x, y) => x.version_id.localeCompare(y.version_id)));
   return canonical(a) === canonical(b);
@@ -234,16 +240,14 @@ export async function publishFrontend({env = process.env, fetchImpl = fetch,
         strategy:'percentage', versions:previous.versions,
         annotations:{'workers/message':`restore-before:${marker}`},
       }});
-      stage = 'restore-response-parse';
-      const restored = nativeDeployment(restoredResponse);
-      stage = 'restore-version-match';
-      if (!sameVersions(restored.versions, previous.versions)) throw failure('RESTORE_VERSION_MISMATCH');
+      stage = 'restore-ack-parse';
+      const restoredId = deploymentAcknowledgement(restoredResponse);
       stage = 'restore-active-read';
       let active = await currentDeployment();
       stage = 'restore-active-match';
-      if (active.id !== restored.id || !sameVersions(active.versions, previous.versions)) {
+      if (active.id !== restoredId || !sameVersions(active.versions, previous.versions)) {
         const problem = failure('RESTORE_NOT_ACTIVE');
-        problem.nativeDiagnostic = {expected_deployment_id:restored.id, observed_deployment_id:active.id,
+        problem.nativeDiagnostic = {expected_deployment_id:restoredId, observed_deployment_id:active.id,
           versions_match:sameVersions(active.versions, previous.versions)};
         throw problem;
       }
@@ -263,8 +267,8 @@ export async function publishFrontend({env = process.env, fetchImpl = fetch,
       if (health.some(result => result.status !== 'fulfilled')) throw failure('RESTORED_HEALTH_FAILED');
       stage = 'recheck-native';
       active = await currentDeployment();
-      if (active.id !== restored.id || !sameVersions(active.versions, previous.versions)) throw failure('RESTORE_SUPERSEDED');
-      return {status:'verified', deployment_id:restored.id, versions:previous.versions, releases:priorVersions};
+      if (active.id !== restoredId || !sameVersions(active.versions, previous.versions)) throw failure('RESTORE_SUPERSEDED');
+      return {status:'verified', deployment_id:restoredId, versions:previous.versions, releases:priorVersions};
     } catch (error) {
       return {status:'failed', stage, cause:safeCause(error)};
     }
@@ -272,12 +276,11 @@ export async function publishFrontend({env = process.env, fetchImpl = fetch,
   let publishStage = 'create-native';
   try {
     publishAttempted = true;
-    const deployed = nativeDeployment(await api(`${scriptPath}/deployments`, {method:'POST',body:{
+    const acknowledgement = await api(`${scriptPath}/deployments`, {method:'POST',body:{
       strategy:'percentage', versions, annotations:{'workers/message':marker},
-    }}));
-    ownDeploymentId = deployed.id;
-    publishStage = 'verify-create-response';
-    if (!sameVersions(deployed.versions, versions)) throw failure('PUBLISH_VERSION_MISMATCH');
+    }});
+    publishStage = 'verify-create-ack';
+    ownDeploymentId = deploymentAcknowledgement(acknowledgement);
     publishStage = 'verify-active-native';
     let active = await currentDeployment();
     if (!owns(active)) throw failure('PUBLISH_NOT_ACTIVE');
