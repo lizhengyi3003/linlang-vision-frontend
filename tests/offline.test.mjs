@@ -37,13 +37,13 @@ class Clock {
   }
 }
 function environment(handler) {
-  const clock = new Clock(), saved = new Map(), calls = [], streams = [], sockets = [], events = [];
+  const clock = new Clock(), saved = new Map(), calls = [], streams = [], sockets = [], events = [], mediaRequests = [], drawn = [];
   const install = (key, value) => {saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key)); Object.defineProperty(globalThis, key, {configurable: true, writable: true, value});};
   const now = Date.now; Date.now = () => clock.now;
   const document = new EventTarget(); document.visibilityState = 'visible';
   document.createElement = type => type === 'video'
     ? {readyState: 2, videoWidth: 1280, videoHeight: 720, srcObject: null, play: async () => {}}
-    : {width: 0, height: 0, getContext: () => ({fillRect() {}, drawImage() {}}), toBlob: callback => callback(new Blob(['frame'], {type: 'image/jpeg'}))};
+    : {width: 0, height: 0, getContext: () => ({fillRect() {}, drawImage(video) {drawn.push(video.srcObject?.track.getSettings().deviceId);}}), toBlob: callback => callback(new Blob(['frame'], {type: 'image/jpeg'}))};
   const window = new EventTarget(); Object.assign(window, {setTimeout: clock.timeout, clearTimeout: clock.clear, setInterval: clock.interval, clearInterval: clock.clear, confirm: () => true});
   const storage = new Map();
   class EventSourceMock {
@@ -61,15 +61,20 @@ function environment(handler) {
     close(code = 1000) {this.readyState = 3; queueMicrotask(() => this.onclose?.({code}));}
     drop() {this.readyState = 3; this.onclose?.({code: 1006});}
   }
-  const media = () => {const track = {stopped: false, stop() {this.stopped = true;}, addEventListener() {}, getSettings: () => ({deviceId: 'test-camera'})}; const stream = {track, getTracks: () => [track], getVideoTracks: () => [track]}; streams.push(stream); return stream;};
+  const media = (deviceId = 'test-camera') => {
+    const track = new EventTarget();
+    Object.assign(track, {stopped: false, readyState: 'live', stop() {this.stopped = true; this.readyState = 'ended';},
+      end() {this.readyState = 'ended'; this.dispatchEvent(new Event('ended'));}, getSettings: () => ({deviceId})});
+    const stream = {track, getTracks: () => [track], getVideoTracks: () => [track]}; streams.push(stream); return stream;
+  };
   install('window', window); install('document', document);
   install('location', {hash: '#dashboard', protocol: 'https:', host: 'vision.test'});
   install('sessionStorage', {getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key)});
-  install('navigator', {mediaDevices: {enumerateDevices: async () => [], getUserMedia: async () => media()}});
+  install('navigator', {mediaDevices: {enumerateDevices: async () => [], getUserMedia: async options => {mediaRequests.push(options); return media(options.video.deviceId?.exact ?? 'test-camera');}}});
   install('EventSource', EventSourceMock); install('WebSocket', SocketMock);
   install('setTimeout', clock.timeout); install('clearTimeout', clock.clear);
   install('fetch', async (path, init = {}) => {calls.push({path: String(path), init, at: clock.now}); return handler(String(path), init);});
-  return {clock, calls, streams, sockets, events, document, storage, media,
+  return {clock, calls, streams, sockets, events, document, storage, media, mediaRequests, drawn,
     restore() {Date.now = now; for (const [key, descriptor] of saved) descriptor ? Object.defineProperty(globalThis, key, descriptor) : delete globalThis[key];},
   };
 }
@@ -99,11 +104,24 @@ async function modules() {
 }
 const renderer = Vue.createRenderer({
   createElement: type => ({type, children: [], parent: null}), createText: text => ({text}), createComment: text => ({comment: text}),
-  insert(node, parent) {node.parent = parent; parent.children.push(node);}, remove(node) {if (node.parent) node.parent.children = node.parent.children.filter(x => x !== node);},
-  setText(node, text) {node.text = text;}, setElementText(node, text) {node.text = text;}, patchProp() {}, parentNode: node => node.parent, nextSibling: () => null,
+  insert(node, parent, anchor) {
+    if (node.parent) node.parent.children = node.parent.children.filter(x => x !== node);
+    const index = anchor ? parent.children.indexOf(anchor) : -1;
+    node.parent = parent; if (index < 0) parent.children.push(node); else parent.children.splice(index, 0, node);
+  },
+  remove(node) {if (node.parent) {node.parent.children = node.parent.children.filter(x => x !== node); node.parent = null;}},
+  setText(node, text) {node.text = text;}, setElementText(node, text) {node.text = text;}, patchProp(node, key, _previous, value) {node[key] = value;},
+  parentNode: node => node.parent, nextSibling: node => node.parent?.children[node.parent.children.indexOf(node) + 1] ?? null,
 });
-function mount(component, props = {}) {const app = renderer.createApp(component, props); const vm = app.mount({children: []}); return {state: vm.$.setupState, unmount: () => app.unmount()};}
+function mount(component, props = {}) {const app = renderer.createApp(component, props); const tree = {children: []}; const vm = app.mount(tree); return {state: vm.$.setupState, tree, unmount: () => app.unmount()};}
 function authorize(api) {api.connection.phase = 'ready'; api.connection.managed = true; api.setAuthentication('authenticated');}
+async function mountCamera() {
+  const loaded = await modules(); authorize(loaded.api); const {useCamera} = await import(loaded.cameraURL); let control;
+  const mounted = mount({setup() {control = useCamera(); return {};}, render: () => null});
+  return {...loaded, control, unmount: mounted.unmount};
+}
+const deferred = () => {let resolve, reject; const promise = new Promise((yes, no) => {resolve = yes; reject = no;}); return {promise, resolve, reject};};
+const cameraDevice = deviceId => ({deviceId, label: deviceId, kind: 'videoinput'});
 
 test('request budgets distinguish status, ordinary GET, chat/test and uploads', async () => {
   const env = environment(() => json({}));
@@ -310,6 +328,202 @@ test('late camera permission grant after offline is immediately released', async
     const starting = control.start(); loaded.api.connection.phase = 'offline'; await flush(); const stream = env.media(); finish(stream); await starting;
     assert.equal(stream.track.stopped, true); assert.equal(control.active.value, false); assert.equal(env.sockets.length, 0);
   } finally {mounted?.unmount(); env.restore();}
+});
+
+test('camera idle selection stays idle; live switching uses actual new media with one socket/timer at the original 5fps', async () => {
+  const env = environment(() => json(ready())); let camera;
+  try {
+    camera = await mountCamera(); const {control} = camera;
+    navigator.mediaDevices.enumerateDevices = async () => ['a', 'b'].map(cameraDevice);
+    await control.selectDevice('a'); assert.equal(env.mediaRequests.length, 0); assert.equal(env.sockets.length, 0);
+    await control.start(); const socket = env.sockets[0]; socket.open(); await env.clock.advance(200);
+    assert.equal(control.activeDeviceId.value, 'a'); assert.equal(env.drawn.at(-1), 'a');
+    const opening = deferred(); navigator.mediaDevices.getUserMedia = () => opening.promise;
+    const switching = control.selectDevice('b');
+    assert.equal(env.streams[0].track.stopped, true); assert.equal(control.opening.value, true); assert.equal(control.activeDeviceId.value, '');
+    assert.match(control.streamState.value, /切换/); await env.clock.advance(1000); assert.equal(socket.sent.length, 1);
+    opening.resolve(env.media('b')); await switching;
+    assert.equal(control.activeDeviceId.value, 'b'); assert.equal(control.device.value, 'b'); assert.equal(control.opening.value, false);
+    assert.equal(env.sockets.length, 1); assert.equal(env.clock.timers.size, 1);
+    await env.clock.advance(1000); assert.equal(socket.sent.length, 6); assert.equal(env.drawn.at(-1), 'b');
+  } finally {camera?.unmount(); env.restore();}
+});
+
+test('camera rapid choices discard late media and stale failures without disturbing the last selected device', async () => {
+  const env = environment(() => json(ready())); let camera;
+  try {
+    camera = await mountCamera(); const {control} = camera;
+    await control.start(); env.sockets[0].open();
+    const pendingB = deferred(), pendingD = deferred();
+    navigator.mediaDevices.getUserMedia = options => options.video.deviceId.exact === 'b' ? pendingB.promise
+      : options.video.deviceId.exact === 'd' ? pendingD.promise : Promise.resolve(env.media(options.video.deviceId.exact));
+    const b = control.selectDevice('b'); await control.selectDevice('c'); const c = env.streams.at(-1);
+    const lateB = env.media('b'); pendingB.resolve(lateB); await b;
+    assert.equal(lateB.track.stopped, true); assert.equal(c.track.stopped, false); assert.equal(control.activeDeviceId.value, 'c');
+    const d = control.selectDevice('d'); await control.selectDevice('e'); const e = env.streams.at(-1);
+    pendingD.reject(new DOMException('', 'NotAllowedError')); await d;
+    assert.equal(c.track.stopped, true); assert.equal(e.track.stopped, false); assert.equal(control.activeDeviceId.value, 'e');
+    assert.equal(control.message.value, ''); assert.equal(env.sockets.length, 1); assert.equal(env.clock.timers.size, 1);
+  } finally {camera?.unmount(); env.restore();}
+});
+
+test('camera switching before socket open retains the connecting transport and starts exactly one frame loop', async () => {
+  const env = environment(() => json(ready())); let camera;
+  try {
+    camera = await mountCamera(); const {control} = camera; await control.start();
+    const socket = env.sockets[0], pending = deferred(); navigator.mediaDevices.getUserMedia = () => pending.promise;
+    const opening = control.selectDevice('b'); socket.open();
+    assert.match(control.streamState.value, /切换/); await env.clock.advance(1000); assert.equal(socket.sent.length, 0);
+    pending.resolve(env.media('b')); await opening; await env.clock.advance(1000);
+    assert.equal(env.sockets.length, 1); assert.equal(env.clock.timers.size, 1); assert.equal(socket.sent.length, 5);
+    assert.equal(control.streamState.value, '采集中'); assert.equal(control.activeDeviceId.value, 'b');
+  } finally {camera?.unmount(); env.restore();}
+});
+
+test('camera unavailable or denied switching stops transport with readable feedback and never falls back or restarts', async () => {
+  for (const [name, hint] of [['NotFoundError', /不存在|断开/], ['OverconstrainedError', /不存在|断开/], ['NotAllowedError', /拒绝/], ['NotReadableError', /无法打开/]]) {
+    const env = environment(() => json(ready())); let camera;
+    try {
+      camera = await mountCamera(); const {control} = camera; await control.start(); env.sockets[0].open();
+      let attempts = 0; navigator.mediaDevices.getUserMedia = async () => {attempts++; throw new DOMException('', name);};
+      await control.selectDevice('missing');
+      assert.equal(env.streams[0].track.stopped, true); assert.equal(control.active.value, false); assert.equal(control.opening.value, false);
+      assert.equal(control.activeDeviceId.value, ''); assert.match(control.message.value, hint); assert.equal(env.sockets[0].readyState, 3);
+      await env.clock.advance(30000); assert.equal(attempts, 1); assert.equal(env.sockets.length, 1); assert.equal(env.clock.timers.size, 0);
+    } finally {camera?.unmount(); env.restore();}
+  }
+});
+
+test('camera stop invalidates pending initial permission and device switches, releasing every late grant', async () => {
+  for (const duringSwitch of [false, true]) {
+    const env = environment(() => json(ready())); let camera;
+    try {
+      camera = await mountCamera(); const {control} = camera;
+      if (duringSwitch) {await control.start(); env.sockets[0].open();}
+      const pending = deferred(); navigator.mediaDevices.getUserMedia = () => pending.promise;
+      const opening = duringSwitch ? control.selectDevice('b') : control.start(); control.stop();
+      const late = env.media(duringSwitch ? 'b' : 'test-camera'); pending.resolve(late); await opening;
+      assert.equal(late.track.stopped, true); assert.equal(control.active.value, false); assert.equal(control.opening.value, false);
+      assert.equal(control.activeDeviceId.value, ''); assert.equal(env.sockets.length, duringSwitch ? 1 : 0); assert.equal(env.clock.timers.size, 0);
+      await control.selectDevice('remember-only'); assert.equal(control.active.value, false); assert.equal(env.sockets.length, duringSwitch ? 1 : 0);
+    } finally {camera?.unmount(); env.restore();}
+  }
+});
+
+test('camera releases pending video.play media immediately on stop or superseding selection', async () => {
+  for (const action of ['stop', 'switch']) {
+    const env = environment(() => json(ready())); let camera;
+    try {
+      camera = await mountCamera(); const {control} = camera; await control.start(); env.sockets[0].open();
+      const pending = deferred(), create = env.document.createElement; let pendingVideo;
+      env.document.createElement = type => {const element = create(type); if (type === 'video' && !pendingVideo) {pendingVideo = element; element.play = () => pending.promise;} return element;};
+      const opening = control.selectDevice('b'); await flush(); const b = env.streams.at(-1);
+      assert.equal(b.track.stopped, false); assert.equal(control.opening.value, true);
+      if (action === 'stop') control.stop(); else await control.selectDevice('c');
+      assert.equal(b.track.stopped, true); assert.equal(pendingVideo.srcObject, null);
+      pending.resolve(); await opening;
+      assert.equal(control.active.value, action === 'switch'); assert.equal(control.activeDeviceId.value, action === 'switch' ? 'c' : '');
+      if (action === 'switch') assert.equal(env.streams.at(-1).track.stopped, false);
+      assert.equal(env.sockets.length, 1); assert.equal(control.opening.value, false);
+    } finally {camera?.unmount(); env.restore();}
+  }
+});
+
+test('camera stop during initial video.play releases its stream and late playback cannot create a socket', async () => {
+  const env = environment(() => json(ready())); let camera;
+  try {
+    camera = await mountCamera(); const pending = deferred(), create = env.document.createElement; let video;
+    env.document.createElement = type => {const element = create(type); if (type === 'video') {video = element; element.play = () => pending.promise;} return element;};
+    const starting = camera.control.start(); await flush(); camera.control.stop();
+    assert.equal(env.streams[0].track.stopped, true); assert.equal(video.srcObject, null);
+    pending.resolve(); await starting;
+    assert.equal(camera.control.active.value, false); assert.equal(env.sockets.length, 0); assert.equal(env.clock.timers.size, 0);
+  } finally {camera?.unmount(); env.restore();}
+});
+
+test('camera ignores an old track ended event but releases a currently lost device', async () => {
+  const env = environment(() => json(ready())); let camera;
+  try {
+    camera = await mountCamera(); const {control} = camera; await control.start(); env.sockets[0].open(); const old = env.streams[0];
+    await control.selectDevice('b'); old.track.end(); assert.equal(control.active.value, true); assert.equal(control.activeDeviceId.value, 'b');
+    env.streams.at(-1).track.end(); assert.equal(control.active.value, false); assert.match(control.message.value, /已断开/);
+    await env.clock.advance(30000); assert.equal(env.sockets.length, 1); assert.equal(env.streams.length, 2);
+  } finally {camera?.unmount(); env.restore();}
+});
+
+test('camera socket loss or auth/offline invalidation cancels a pending switch without reopening media', async () => {
+  for (const action of ['socket', 'offline', 'forbidden']) {
+    const env = environment(() => json(ready())); let camera;
+    try {
+      camera = await mountCamera(); const {control, api} = camera; await control.start(); env.sockets[0].open();
+      const pending = deferred(); navigator.mediaDevices.getUserMedia = () => pending.promise; const opening = control.selectDevice('b');
+      if (action === 'socket') env.sockets[0].drop(); else if (action === 'offline') api.connection.phase = 'offline'; else api.setAuthentication('forbidden');
+      const late = env.media('b'); pending.resolve(late); await opening; await flush();
+      assert.equal(late.track.stopped, true); assert.equal(control.active.value, false); assert.equal(control.activeDeviceId.value, '');
+      authorize(api); await env.clock.advance(30000); assert.equal(env.sockets.length, 1); assert.equal(env.clock.timers.size, 0);
+    } finally {camera?.unmount(); env.restore();}
+  }
+});
+
+test('camera rejects a wrong or unverifiable explicit device instead of reporting a successful switch', async () => {
+  for (const actual of ['wrong-device', '']) {
+    const env = environment(() => json(ready())); let camera;
+    try {
+      camera = await mountCamera(); const {control} = camera; await control.start(); env.sockets[0].open();
+      const wrong = env.media(actual); navigator.mediaDevices.getUserMedia = async () => wrong; await control.selectDevice('requested');
+      assert.equal(wrong.track.stopped, true); assert.equal(control.active.value, false); assert.equal(control.activeDeviceId.value, '');
+      assert.match(control.message.value, /未返回所选摄像头/); assert.equal(env.sockets.length, 1); assert.equal(env.sockets[0].readyState, 3);
+    } finally {camera?.unmount(); env.restore();}
+  }
+});
+
+test('camera stale encoding callbacks cannot send an old camera frame or clear the new encoder busy state', async () => {
+  const env = environment(() => json(ready())); let camera;
+  try {
+    const callbacks = [], create = env.document.createElement;
+    env.document.createElement = type => {const element = create(type); if (type === 'canvas') element.toBlob = callback => callbacks.push(callback); return element;};
+    camera = await mountCamera(); const {control} = camera; await control.start(); env.sockets[0].open();
+    await env.clock.advance(200); assert.equal(callbacks.length, 1);
+    await control.selectDevice('b'); await env.clock.advance(200); assert.equal(callbacks.length, 2);
+    callbacks[0](new Blob(['old'])); await env.clock.advance(400);
+    assert.equal(env.sockets[0].sent.length, 0); assert.equal(callbacks.length, 2, 'old callback must not release the newer encoder');
+    callbacks[1](new Blob(['new'])); await flush(); assert.equal(env.sockets[0].sent.length, 1);
+    assert.equal(await env.sockets[0].sent[0].text(), 'new'); assert.equal(env.drawn.at(-1), 'b');
+    await env.clock.advance(200); assert.equal(callbacks.length, 3);
+    control.stop(); callbacks[2](new Blob(['stopped'])); assert.equal(env.sockets[0].sent.length, 1);
+  } finally {camera?.unmount(); env.restore();}
+});
+
+test('camera stale device enumeration cannot override explicit selection or a newer enumeration', async () => {
+  const env = environment(() => json(ready())); let camera;
+  try {
+    camera = await mountCamera(); const {control} = camera;
+    const pending = deferred(); navigator.mediaDevices.enumerateDevices = () => pending.promise; const listing = control.refreshDevices();
+    await control.selectDevice('b'); pending.resolve([cameraDevice('a')]); await listing;
+    assert.equal(control.device.value, 'b'); assert.equal(env.mediaRequests.length, 0);
+    const old = deferred(), recent = deferred(); let calls = 0;
+    navigator.mediaDevices.enumerateDevices = () => ++calls === 1 ? old.promise : recent.promise;
+    const previous = control.refreshDevices(), next = control.refreshDevices();
+    recent.resolve([cameraDevice('b')]); await next; old.resolve([cameraDevice('a')]); await previous;
+    assert.deepEqual(control.devices.value.map(item => item.deviceId), ['b']); assert.equal(control.device.value, 'b');
+    camera.api.setAuthentication('forbidden'); await control.selectDevice('forbidden'); await control.start();
+    assert.equal(control.device.value, 'b'); assert.equal(env.mediaRequests.length, 0); assert.equal(env.sockets.length, 0);
+  } finally {camera?.unmount(); env.restore();}
+});
+
+test('Dashboard camera selector stays operable during capture and dispatches only explicit device changes', async () => {
+  const env = environment(() => json([])); let camera, dashboard;
+  try {
+    camera = await mountCamera(); const {control} = camera; navigator.mediaDevices.enumerateDevices = async () => ['a', 'b'].map(cameraDevice);
+    await control.refreshDevices(); await control.start(); env.sockets[0].open();
+    dashboard = mount(await camera.component('Dashboard.vue', true), {camera: null, counts: null, canPublish: true, canEnroll: false, liveFresh: true, control});
+    await flush();
+    const find = node => node.type === 'select' && node['aria-label'] === '选择摄像头' ? node : (node.children ?? []).map(find).find(Boolean);
+    const selector = find(dashboard.tree); assert.ok(selector); assert.equal(selector.disabled, false);
+    selector.onChange({target: {value: 'b'}}); await flush();
+    assert.equal(control.device.value, 'b'); assert.equal(control.activeDeviceId.value, 'b'); assert.equal(env.sockets.length, 1);
+    camera.api.connection.phase = 'offline'; await flush(); assert.equal(selector.disabled, true); assert.equal(control.active.value, false);
+  } finally {dashboard?.unmount(); camera?.unmount(); env.restore();}
 });
 
 test('Records ignores old selections, pauses polling and never resumes a failed upload batch', async () => {
