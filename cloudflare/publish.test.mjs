@@ -87,6 +87,11 @@ function fixture(options = {}) {
     state.events.push(`${method} ${p}`);
     if (p === script+'/deployments' && method === 'GET') {
       if (options.interveneBeforePublish && state.uploaded && !state.deploymentPosts.length) state.active = structuredClone(other);
+      if (options.stalePublishRead && state.deploymentPosts.length === 1 && !state.stalePublishObserved) {
+        state.stalePublishObserved = true;
+        return response({deployments:[before]});
+      }
+      if (options.staleRestoreRead && state.deploymentPosts.length > 1) return response({deployments:[before]});
       return response({deployments:[state.active]});
     }
     if (p === script+'/settings' && method === 'GET') return response({bindings:bindings(options.staleSettings ? sha : oldSha)});
@@ -129,6 +134,7 @@ function fixture(options = {}) {
         state.active = {id:ids.published,...body};
         if (options.losePublishAck) throw new Error('Response lost after mutation');
       } else {
+        if (options.failRollbackEnvelope) return Response.json({success:false,errors:[{code:10000,message:'fake-cf-token fake-readonly-gh-token fake-asset-jwt'}]},{status:403});
         if (options.failRollback) throw new Error('Restore failed');
         state.active = {id:ids.restored,...body};
       }
@@ -140,6 +146,41 @@ function fixture(options = {}) {
     ...(options.realGuards ? {} : {mainCheck,releaseCheck:publicCheck})});
   return {state,run,env,before};
 }
+
+test('post-publish native view mismatch records the actual safe failure code and preserves fail-closed recovery', async () => {
+  const f = fixture({stalePublishRead:true});
+  await assert.rejects(f.run(), error => {
+    assert.equal(error.report.stage,'verify-active-native');
+    assert.equal(error.report.cause.code,'PUBLISH_NOT_ACTIVE');
+    assert.equal(error.report.rollback.status,'verified');
+    return true;
+  });
+});
+
+test('post-restore native view mismatch records expected and observed IDs without claiming success', async () => {
+  const f = fixture({failNewHealth:true,staleRestoreRead:true});
+  await assert.rejects(f.run(), error => {
+    const rollback=error.report.rollback;
+    assert.equal(rollback.status,'failed');assert.equal(rollback.stage,'restore-active-match');
+    assert.equal(rollback.cause.code,'RESTORE_NOT_ACTIVE');
+    assert.equal(rollback.cause.native.expected_deployment_id,ids.restored);
+    assert.equal(rollback.cause.native.observed_deployment_id,ids.before);
+    assert.equal(rollback.cause.native.versions_match,true);
+    return true;
+  });
+});
+
+test('diagnostics retain only API method path HTTP status and numeric codes, never raw error text or credentials', async () => {
+  const f = fixture({failNewHealth:true,failRollbackEnvelope:true});
+  await assert.rejects(f.run(), error => {
+    const rollback=error.report.rollback;
+    assert.equal(rollback.stage,'restore-request');
+    assert.deepEqual(rollback.cause.api,{method:'POST',path:'/workers/scripts/class-vision-edge/deployments',http_status:403,error_codes:[10000]});
+    const logged=JSON.stringify(error.report);
+    for(const value of ['fake-cf-token','fake-readonly-gh-token','fake-asset-jwt','Simulated public verification failure']) assert.equal(logged.includes(value),false);
+    return true;
+  });
+});
 
 test('successful release uses two main checks, inactive version upload and explicit native deployment', async () => {
   const f = fixture({bucket:true}); const report = await f.run();

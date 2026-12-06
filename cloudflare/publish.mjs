@@ -19,9 +19,36 @@ class PublishFailure extends Error {
   }
 }
 function failure(code, report) { return new PublishFailure(code, report); }
+function safeCause(error) {
+  const cause = {code:/^[A-Z0-9_]{1,80}$/.test(error?.code || '') ? error.code : 'UNCLASSIFIED',
+    type:/^[A-Za-z]{1,32}$/.test(error?.name || '') ? error.name : 'Error'};
+  const frame = /publish\.mjs:(\d+):(\d+)/.exec(error?.stack || '');
+  if (frame) cause.publisher_line = Number(frame[1]);
+  const d = error?.apiDiagnostic;
+  if (d && ['GET','POST'].includes(d.method) && /^\/workers\/[A-Za-z0-9/_-]+$/.test(d.path || '')) {
+    cause.api = {method:d.method, path:d.path, http_status:d.httpStatus,
+      error_codes:(d.errorCodes || []).filter(Number.isSafeInteger)};
+  }
+  const n = error?.nativeDiagnostic;
+  if (n) {
+    cause.native = {};
+    for (const key of ['id_valid','strategy_percentage','versions_is_array','versions_match']) {
+      if (typeof n[key] === 'boolean') cause.native[key] = n[key];
+    }
+    for (const key of ['expected_deployment_id','observed_deployment_id']) {
+      if (uuidPattern.test(n[key] || '')) cause.native[key] = n[key];
+    }
+  }
+  return cause;
+}
 function nativeDeployment(value) {
   if (!uuidPattern.test(value?.id || '') || value.strategy !== 'percentage'
-    || !Array.isArray(value.versions) || !value.versions.length) throw failure('INVALID_NATIVE_DEPLOYMENT');
+    || !Array.isArray(value.versions) || !value.versions.length) {
+    const problem = failure('INVALID_NATIVE_DEPLOYMENT');
+    problem.nativeDiagnostic = {id_valid:uuidPattern.test(value?.id || ''),
+      strategy_percentage:value?.strategy === 'percentage', versions_is_array:Array.isArray(value?.versions)};
+    throw problem;
+  }
   const versions = value.versions.map(item => {
     if (!uuidPattern.test(item?.version_id || '') || !Number.isFinite(item.percentage)
       || item.percentage < 0.01 || item.percentage > 100) throw failure('INVALID_NATIVE_PERCENTAGE');
@@ -75,7 +102,12 @@ export async function publishFrontend({env = process.env, fetchImpl = fetch,
       response = await fetchImpl(`${apiRoot}${path}`, {method, body, headers, credentials:'omit', cache:'no-store', redirect:'error', signal:AbortSignal.timeout(120000)});
       if (response.redirected || response.status >= 300 && response.status < 400) throw failure('CLOUDFLARE_REDIRECT');
       const result = await response.json();
-      if (!response.ok || result.success !== true || result.result === undefined) throw failure('CLOUDFLARE_API_FAILURE');
+      if (!response.ok || result.success !== true || result.result === undefined) {
+        const problem = failure('CLOUDFLARE_API_FAILURE');
+        problem.apiDiagnostic = {method, path:path.split('?')[0], httpStatus:response.status,
+          errorCodes:Array.isArray(result.errors) ? result.errors.map(item => item.code) : []};
+        throw problem;
+      }
       return result.result;
     } catch (error) {
       if (error instanceof PublishFailure) throw error;
@@ -197,14 +229,24 @@ export async function publishFrontend({env = process.env, fetchImpl = fetch,
       // A timed-out publish acknowledgement may still have changed traffic.
       // Reconciliation requires our unique uploaded version AND marker.
       ownDeploymentId ??= current.id;
-      stage = 'restore-native';
-      const restored = nativeDeployment(await api(`${scriptPath}/deployments`, {method:'POST',body:{
+      stage = 'restore-request';
+      const restoredResponse = await api(`${scriptPath}/deployments`, {method:'POST',body:{
         strategy:'percentage', versions:previous.versions,
         annotations:{'workers/message':`restore-before:${marker}`},
-      }}));
+      }});
+      stage = 'restore-response-parse';
+      const restored = nativeDeployment(restoredResponse);
+      stage = 'restore-version-match';
       if (!sameVersions(restored.versions, previous.versions)) throw failure('RESTORE_VERSION_MISMATCH');
+      stage = 'restore-active-read';
       let active = await currentDeployment();
-      if (active.id !== restored.id || !sameVersions(active.versions, previous.versions)) throw failure('RESTORE_NOT_ACTIVE');
+      stage = 'restore-active-match';
+      if (active.id !== restored.id || !sameVersions(active.versions, previous.versions)) {
+        const problem = failure('RESTORE_NOT_ACTIVE');
+        problem.nativeDiagnostic = {expected_deployment_id:restored.id, observed_deployment_id:active.id,
+          versions_match:sameVersions(active.versions, previous.versions)};
+        throw problem;
+      }
       stage = 'verify-version-bindings';
       for (const old of priorVersions) {
         const restoredVersion = await versionInfo(old.version_id);
@@ -223,28 +265,33 @@ export async function publishFrontend({env = process.env, fetchImpl = fetch,
       active = await currentDeployment();
       if (active.id !== restored.id || !sameVersions(active.versions, previous.versions)) throw failure('RESTORE_SUPERSEDED');
       return {status:'verified', deployment_id:restored.id, versions:previous.versions, releases:priorVersions};
-    } catch {
-      return {status:'failed', stage};
+    } catch (error) {
+      return {status:'failed', stage, cause:safeCause(error)};
     }
   }
+  let publishStage = 'create-native';
   try {
     publishAttempted = true;
     const deployed = nativeDeployment(await api(`${scriptPath}/deployments`, {method:'POST',body:{
       strategy:'percentage', versions, annotations:{'workers/message':marker},
     }}));
     ownDeploymentId = deployed.id;
+    publishStage = 'verify-create-response';
     if (!sameVersions(deployed.versions, versions)) throw failure('PUBLISH_VERSION_MISMATCH');
+    publishStage = 'verify-active-native';
     let active = await currentDeployment();
     if (!owns(active)) throw failure('PUBLISH_NOT_ACTIVE');
+    publishStage = 'verify-public-release';
     const health = await releaseCheck({origin:publicSite, sha:release, fetchImpl});
     if (health?.verified !== true || health.release !== release) throw failure('PUBLIC_RELEASE_NOT_VERIFIED');
+    publishStage = 'recheck-active-native';
     active = await currentDeployment();
     if (!owns(active)) throw failure('PUBLISH_SUPERSEDED');
     return {...report, status:'verified', deployment_id:ownDeploymentId, public_health:health};
-  } catch {
+  } catch (error) {
     const rollback = await recover();
     // Even a healthy successful rollback must leave this Actions run failed.
-    throw failure('PUBLISH_OR_VERIFICATION_FAILED', {...report, status:'failed', deployment_id:ownDeploymentId, rollback});
+    throw failure('PUBLISH_OR_VERIFICATION_FAILED', {...report, status:'failed', stage:publishStage, cause:safeCause(error), deployment_id:ownDeploymentId, rollback});
   }
 }
 
