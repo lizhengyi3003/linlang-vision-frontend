@@ -1,84 +1,263 @@
-import {createHash} from 'node:crypto';
+import {createHash, randomUUID} from 'node:crypto';
 import {readFile, readdir, appendFile} from 'node:fs/promises';
 import {dirname, join, extname, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {isCurrentMain, verifyPublicRelease} from './release-safety.mjs';
 
 // Native REST deployment: no CLI initialization, dependency changes, DNS writes,
 // or runtime-origin credentials in GitHub. Existing secret_text bindings stay.
 const here = dirname(fileURLToPath(import.meta.url));
-const token = process.env.CLOUDFLARE_API_TOKEN?.trim();
-const account = process.env.CLOUDFLARE_ACCOUNT_ID;
-const worker = process.env.CLOUDFLARE_WORKER_NAME || 'class-vision-edge';
-const release = process.env.RELEASE_SHA || process.env.GITHUB_SHA;
-if (!token || !/^[a-f0-9]{32}$/.test(account || '') || worker !== 'class-vision-edge') throw new Error('Missing or invalid scoped deployment configuration');
-if (!/^[a-f0-9]{40}$/.test(release || '')) throw new Error('A full GitHub commit SHA is required');
-if (process.env.GITHUB_REPOSITORY && process.env.GITHUB_REPOSITORY !== 'lizhengyi3003/linlang-vision-frontend') throw new Error('Wrong deployment repository');
-
-const apiRoot = `https://api.cloudflare.com/client/v4/accounts/${account}`;
-async function api(path, {method = 'GET', body, uploadToken} = {}) {
-  const headers = {Authorization: `Bearer ${uploadToken || token}`};
-  if (body && !(body instanceof FormData)) {
-    headers['Content-Type'] = 'application/json'; body = JSON.stringify(body);
-  }
-  const response = await fetch(`${apiRoot}${path}`, {method, body, headers, redirect: 'error', signal: AbortSignal.timeout(120000)});
-  const result = await response.json();
-  if (!response.ok || result.success === false) throw new Error(`Cloudflare ${method} failed: HTTP ${response.status}; codes=${result.errors?.map(x => x.code).join(',') || 'unknown'}`);
-  return result.result;
-}
-
-const assets = new Map(), manifest = {};
-const dist = resolve(process.env.ASSETS_DIRECTORY || join(here, '..', 'dist'));
-const mimeTypes = {'.html':'text/html; charset=utf-8','.js':'application/javascript; charset=utf-8',
-  '.css':'text/css; charset=utf-8','.svg':'image/svg+xml','.png':'image/png','.jpg':'image/jpeg',
-  '.jpeg':'image/jpeg','.webp':'image/webp','.ico':'image/x-icon','.woff2':'font/woff2',
-  '.json':'application/json','.txt':'text/plain; charset=utf-8'};
-async function scan(directory, prefix = '') {
-  for (const entry of await readdir(directory, {withFileTypes:true})) {
-    if (entry.isSymbolicLink() || entry.name.startsWith('.')) throw new Error('Hidden files and symlinks must not enter static assets');
-    if (['_headers','_redirects'].includes(entry.name)) continue;
-    const relative = `${prefix}/${entry.name}`;
-    if (entry.isDirectory()) {await scan(join(directory, entry.name), relative); continue;}
-    const bytes = await readFile(join(directory, entry.name));
-    if (bytes.length > 25 * 1024 * 1024) throw new Error('Asset exceeds the platform file budget');
-    const extension = extname(entry.name);
-    // Official Static Assets direct-upload hash, not the Vite filename hash.
-    const base64 = bytes.toString('base64');
-    const hash = createHash('sha256').update(base64 + extension.slice(1)).digest('hex').slice(0,32);
-    manifest[relative] = {hash, size:bytes.length};
-    assets.set(hash, {base64, mime:mimeTypes[extension] || 'application/octet-stream'});
+const repository = 'lizhengyi3003/linlang-vision-frontend';
+const publicSite = 'https://vision.feichuan.ltd';
+const shaPattern = /^[a-f0-9]{40}$/;
+const uuidPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+class PublishFailure extends Error {
+  constructor(code, report) {
+    super(`Frontend deployment failed: ${code}`);
+    this.code = code;
+    if (report) this.report = report;
   }
 }
-await scan(dist);
-if (!manifest['/index.html'] || Object.keys(manifest).some(path => /^\/(api|ws|_service)(\/|$)/.test(path))) throw new Error('Invalid static namespace layout');
-const session = await api(`/workers/scripts/${worker}/assets-upload-session`, {method:'POST',body:{manifest}});
-let completion = session.buckets.length ? null : session.jwt;
-for (const bucket of session.buckets) {
+function failure(code, report) { return new PublishFailure(code, report); }
+function nativeDeployment(value) {
+  if (!uuidPattern.test(value?.id || '') || value.strategy !== 'percentage'
+    || !Array.isArray(value.versions) || !value.versions.length) throw failure('INVALID_NATIVE_DEPLOYMENT');
+  const versions = value.versions.map(item => {
+    if (!uuidPattern.test(item?.version_id || '') || !Number.isFinite(item.percentage)
+      || item.percentage < 0.01 || item.percentage > 100) throw failure('INVALID_NATIVE_PERCENTAGE');
+    return {version_id:item.version_id, percentage:item.percentage};
+  });
+  if (new Set(versions.map(v => v.version_id)).size !== versions.length
+    || Math.abs(versions.reduce((n, v) => n + v.percentage, 0) - 100) > 0.000001) throw failure('INVALID_NATIVE_PERCENTAGE');
+  return {id:value.id, strategy:'percentage', versions, annotations:value.annotations || {}};
+}
+function sameVersions(a, b) {
+  const canonical = values => JSON.stringify([...values].sort((x, y) => x.version_id.localeCompare(y.version_id)));
+  return canonical(a) === canonical(b);
+}
+function bindingsOf(value) {
+  if (!Array.isArray(value)) throw failure('INVALID_BINDINGS_RESPONSE');
+  return value;
+}
+function releaseOf(bindings) {
+  const values = bindings.filter(b => b.name === 'FRONTEND_RELEASE' && b.type === 'plain_text');
+  if (values.length !== 1 || !shaPattern.test(values[0].text || '')) throw failure('INVALID_RELEASE_BINDING');
+  return values[0].text;
+}
+function requireSecrets(bindings, names) {
+  if (names.some(name => !bindings.some(b => b.name === name && b.type === 'secret_text'))) throw failure('SECRET_BINDING_NOT_PRESERVED');
+}
+
+// Dependency seams are for mock-only orchestration tests; importing this module
+// never reads credentials or performs a deployment.
+export async function publishFrontend({env = process.env, fetchImpl = fetch,
+  mainCheck = isCurrentMain, releaseCheck = verifyPublicRelease,
+  io = {readFile, readdir}, onSnapshot = async () => {}} = {}) {
+  const token = env.CLOUDFLARE_API_TOKEN?.trim();
+  const ghToken = env.GH_TOKEN?.trim();
+  const account = env.CLOUDFLARE_ACCOUNT_ID;
+  const worker = env.CLOUDFLARE_WORKER_NAME || 'class-vision-edge';
+  const release = env.RELEASE_SHA || env.GITHUB_SHA;
+  if (!token || !/^[a-f0-9]{32}$/.test(account || '') || worker !== 'class-vision-edge') throw new Error('Missing or invalid scoped deployment configuration');
+  if (!shaPattern.test(release || '')) throw new Error('A full GitHub commit SHA is required');
+  if (env.GITHUB_REPOSITORY !== repository) throw new Error('Wrong deployment repository');
+  if (env.PUBLIC_SITE_URL !== publicSite) throw new Error('Wrong public site origin');
+  if (!ghToken || /\s|[\x00-\x1f\x7f]/.test(ghToken)) throw new Error('A read-only GitHub token is required');
+
+  const apiRoot = `https://api.cloudflare.com/client/v4/accounts/${account}`;
+  async function api(path, {method = 'GET', body, uploadToken} = {}) {
+    const headers = {Authorization: `Bearer ${uploadToken || token}`};
+    if (body && !(body instanceof FormData)) {
+      headers['Content-Type'] = 'application/json'; body = JSON.stringify(body);
+    }
+    let response;
+    try {
+      response = await fetchImpl(`${apiRoot}${path}`, {method, body, headers, credentials:'omit', cache:'no-store', redirect:'error', signal:AbortSignal.timeout(120000)});
+      if (response.redirected || response.status >= 300 && response.status < 400) throw failure('CLOUDFLARE_REDIRECT');
+      const result = await response.json();
+      if (!response.ok || result.success !== true || result.result === undefined) throw failure('CLOUDFLARE_API_FAILURE');
+      return result.result;
+    } catch (error) {
+      if (error instanceof PublishFailure) throw error;
+      // Do not echo transport errors, API bodies, or either bearer credential.
+      throw failure('CLOUDFLARE_REQUEST_FAILED');
+    } finally {
+      try { Promise.resolve(response?.body?.cancel()).catch(() => {}); } catch { /* stream already consumed */ }
+    }
+  }
+  const scriptPath = `/workers/scripts/${worker}`;
+  const currentDeployment = async () => {
+    const result = await api(`${scriptPath}/deployments`);
+    return nativeDeployment(result?.deployments?.[0]);
+  };
+  const versionInfo = async id => {
+    const result = await api(`${scriptPath}/versions/${id}`);
+    if (result?.id !== id) throw failure('WRONG_VERSION_RESPONSE');
+    const bindings = bindingsOf(result.resources?.bindings);
+    return {version_id:id, release:releaseOf(bindings), bindings};
+  };
+  const currentMain = () => mainCheck({repository, sha:release, token:ghToken, fetchImpl});
+
+  const assets = new Map(), manifest = {};
+  const dist = resolve(env.ASSETS_DIRECTORY || join(here, '..', 'dist'));
+  const mimeTypes = {'.html':'text/html; charset=utf-8','.js':'application/javascript; charset=utf-8',
+    '.css':'text/css; charset=utf-8','.svg':'image/svg+xml','.png':'image/png','.jpg':'image/jpeg',
+    '.jpeg':'image/jpeg','.webp':'image/webp','.ico':'image/x-icon','.woff2':'font/woff2',
+    '.json':'application/json','.txt':'text/plain; charset=utf-8'};
+  async function scan(directory, prefix = '') {
+    for (const entry of await io.readdir(directory, {withFileTypes:true})) {
+      if (entry.isSymbolicLink() || entry.name.startsWith('.')) throw new Error('Hidden files and symlinks must not enter static assets');
+      if (['_headers','_redirects'].includes(entry.name)) continue;
+      const relative = `${prefix}/${entry.name}`;
+      if (entry.isDirectory()) {await scan(join(directory, entry.name), relative); continue;}
+      const bytes = await io.readFile(join(directory, entry.name));
+      if (bytes.length > 25 * 1024 * 1024) throw new Error('Asset exceeds the platform file budget');
+      const extension = extname(entry.name);
+      // Official Static Assets direct-upload hash, not the Vite filename hash.
+      const base64 = bytes.toString('base64');
+      const hash = createHash('sha256').update(base64 + extension.slice(1)).digest('hex').slice(0,32);
+      manifest[relative] = {hash, size:bytes.length};
+      assets.set(hash, {base64, mime:mimeTypes[extension] || 'application/octet-stream'});
+    }
+  }
+  await scan(dist);
+  if (!manifest['/index.html'] || Object.keys(manifest).some(path => /^\/(api|ws|_service)(\/|$)/.test(path))) throw new Error('Invalid static namespace layout');
+  const metadata = JSON.parse(await io.readFile(join(here, 'metadata.json'), 'utf8'));
+  const headersText = await io.readFile(join(here, '_headers'), 'utf8');
+  const source = await io.readFile(join(here, 'worker.mjs'), 'utf8');
+  if (!await currentMain()) return {status:'skipped', reason:'main-moved-before-upload', release};
+
+  // Read the active native deployment, not the most recently uploaded version.
+  // The latter may belong to an older CI which uploaded but never published.
+  const previous = await currentDeployment();
+  const settings = await api(`${scriptPath}/settings`);
+  const settingsBindings = bindingsOf(settings?.bindings);
+  const secretNames = [...new Set(['CF_ACCESS_CLIENT_ID','CF_ACCESS_CLIENT_SECRET',
+    ...settingsBindings.filter(b => b.type === 'secret_text').map(b => b.name)])];
+  requireSecrets(settingsBindings, secretNames);
+  const priorVersions = [];
+  for (const item of previous.versions) {
+    const info = await versionInfo(item.version_id);
+    requireSecrets(info.bindings, ['CF_ACCESS_CLIENT_ID','CF_ACCESS_CLIENT_SECRET']);
+    priorVersions.push({version_id:info.version_id, release:info.release});
+  }
+  const snapshot = {deployment_id:previous.id, strategy:previous.strategy,
+    versions:previous.versions, releases:priorVersions};
+  // Only native IDs, percentages and validated commit SHAs leave the function.
+  await onSnapshot({phase:'rollback-snapshot', worker, release, previous:snapshot});
+
+  const session = await api(`${scriptPath}/assets-upload-session`, {method:'POST',body:{manifest}});
+  if (!Array.isArray(session?.buckets) || !session.jwt) throw failure('INVALID_ASSET_SESSION');
+  let completion = session.buckets.length ? null : session.jwt;
+  for (const bucket of session.buckets) {
+    const form = new FormData();
+    for (const hash of bucket) {
+      const asset = assets.get(hash);
+      if (!asset) throw new Error('Unexpected requested asset hash');
+      form.append(hash, new Blob([asset.base64], {type:asset.mime}), hash);
+    }
+    const result = await api('/workers/assets/upload?base64=true', {method:'POST',body:form,uploadToken:session.jwt});
+    if (result.jwt) completion = result.jwt;
+  }
+  if (!completion) throw new Error('Assets did not return a completion token');
+  metadata.keep_bindings = ['secret_text'];
+  metadata.assets.jwt = completion;
+  metadata.assets.config._headers = headersText + `\n/*\n  X-Class-Release: ${release}\n`;
+  metadata.bindings = metadata.bindings.filter(binding => binding.name !== 'FRONTEND_RELEASE');
+  metadata.bindings.push({type:'plain_text',name:'FRONTEND_RELEASE',text:release});
   const form = new FormData();
-  for (const hash of bucket) {
-    const asset = assets.get(hash);
-    if (!asset) throw new Error('Unexpected requested asset hash');
-    form.append(hash, new Blob([asset.base64], {type:asset.mime}), hash);
+  form.append('metadata',new Blob([JSON.stringify(metadata)],{type:'application/json'}));
+  form.append('worker.mjs',new Blob([source],{type:'application/javascript+module'}),'worker.mjs');
+  // Uploading a version does not change traffic. Never use PUT script here.
+  const uploaded = await api(`${scriptPath}/versions`, {method:'POST', body:form});
+  if (!uuidPattern.test(uploaded?.id || '')) throw failure('INVALID_UPLOADED_VERSION');
+  const version = await versionInfo(uploaded.id);
+  requireSecrets(version.bindings, secretNames);
+  if (version.release !== release) throw failure('UPLOADED_RELEASE_MISMATCH');
+  if (!await currentMain()) return {status:'skipped', reason:'main-moved-before-deploy', release, version_id:version.version_id};
+  const latestBeforePublish = await currentDeployment();
+  if (latestBeforePublish.id !== previous.id || !sameVersions(latestBeforePublish.versions, previous.versions)) throw failure('BASELINE_CHANGED_BEFORE_PUBLISH');
+
+  const versions = [{version_id:version.version_id, percentage:100}];
+  const marker = `class-release:${release}:${randomUUID()}`;
+  const report = {worker, release, version_id:version.version_id,
+    assets:Object.keys(manifest).length, static_bytes:Object.values(manifest).reduce((sum,value)=>sum+value.size,0), previous:snapshot};
+  let ownDeploymentId = null;
+  let publishAttempted = false;
+  const owns = current => sameVersions(current.versions, versions)
+    && current.annotations['workers/message'] === marker
+    && (!ownDeploymentId || current.id === ownDeploymentId);
+
+  async function recover() {
+    if (!publishAttempted) return {status:'not-attempted'};
+    let stage = 'ownership';
+    try {
+      const current = await currentDeployment();
+      if (!owns(current)) return {status:'skipped-not-owner', observed_deployment_id:current.id};
+      // A timed-out publish acknowledgement may still have changed traffic.
+      // Reconciliation requires our unique uploaded version AND marker.
+      ownDeploymentId ??= current.id;
+      stage = 'restore-native';
+      const restored = nativeDeployment(await api(`${scriptPath}/deployments`, {method:'POST',body:{
+        strategy:'percentage', versions:previous.versions,
+        annotations:{'workers/message':`restore-before:${marker}`},
+      }}));
+      if (!sameVersions(restored.versions, previous.versions)) throw failure('RESTORE_VERSION_MISMATCH');
+      let active = await currentDeployment();
+      if (active.id !== restored.id || !sameVersions(active.versions, previous.versions)) throw failure('RESTORE_NOT_ACTIVE');
+      stage = 'verify-version-bindings';
+      for (const old of priorVersions) {
+        const restoredVersion = await versionInfo(old.version_id);
+        if (restoredVersion.release !== old.release) throw failure('RESTORED_RELEASE_MISMATCH');
+        requireSecrets(restoredVersion.bindings, ['CF_ACCESS_CLIENT_ID','CF_ACCESS_CLIENT_SECRET']);
+      }
+      stage = 'verify-previous-public-release';
+      const health = await Promise.allSettled([...new Set(priorVersions.map(v => v.release))]
+        .map(async sha => {
+          const result = await releaseCheck({origin:publicSite, sha, fetchImpl});
+          if (result?.verified !== true || result.release !== sha) throw failure('RESTORED_HEALTH_FAILED');
+          return result;
+        }));
+      if (health.some(result => result.status !== 'fulfilled')) throw failure('RESTORED_HEALTH_FAILED');
+      stage = 'recheck-native';
+      active = await currentDeployment();
+      if (active.id !== restored.id || !sameVersions(active.versions, previous.versions)) throw failure('RESTORE_SUPERSEDED');
+      return {status:'verified', deployment_id:restored.id, versions:previous.versions, releases:priorVersions};
+    } catch {
+      return {status:'failed', stage};
+    }
   }
-  const result = await api('/workers/assets/upload?base64=true', {method:'POST',body:form,uploadToken:session.jwt});
-  if (result.jwt) completion = result.jwt;
+  try {
+    publishAttempted = true;
+    const deployed = nativeDeployment(await api(`${scriptPath}/deployments`, {method:'POST',body:{
+      strategy:'percentage', versions, annotations:{'workers/message':marker},
+    }}));
+    ownDeploymentId = deployed.id;
+    if (!sameVersions(deployed.versions, versions)) throw failure('PUBLISH_VERSION_MISMATCH');
+    let active = await currentDeployment();
+    if (!owns(active)) throw failure('PUBLISH_NOT_ACTIVE');
+    const health = await releaseCheck({origin:publicSite, sha:release, fetchImpl});
+    if (health?.verified !== true || health.release !== release) throw failure('PUBLIC_RELEASE_NOT_VERIFIED');
+    active = await currentDeployment();
+    if (!owns(active)) throw failure('PUBLISH_SUPERSEDED');
+    return {...report, status:'verified', deployment_id:ownDeploymentId, public_health:health};
+  } catch {
+    const rollback = await recover();
+    // Even a healthy successful rollback must leave this Actions run failed.
+    throw failure('PUBLISH_OR_VERIFICATION_FAILED', {...report, status:'failed', deployment_id:ownDeploymentId, rollback});
+  }
 }
-if (!completion) throw new Error('Assets did not return a completion token');
-const metadata = JSON.parse(await readFile(join(here, 'metadata.json'), 'utf8'));
-metadata.keep_bindings = ['secret_text'];
-metadata.assets.jwt = completion;
-metadata.assets.config._headers = (await readFile(join(here, '_headers'),'utf8')) + `\n/*\n  X-Class-Release: ${release}\n`;
-metadata.bindings.push({type:'plain_text',name:'FRONTEND_RELEASE',text:release});
-const source = await readFile(join(here,'worker.mjs'),'utf8');
-const form = new FormData();
-form.append('metadata',new Blob([JSON.stringify(metadata)],{type:'application/json'}));
-form.append('worker.mjs',new Blob([source],{type:'application/javascript+module'}),'worker.mjs');
-const deployed = await api(`/workers/scripts/${worker}`,{method:'PUT',body:form});
-const settings = await api(`/workers/scripts/${worker}/settings`);
-for (const name of ['CF_ACCESS_CLIENT_ID','CF_ACCESS_CLIENT_SECRET']) {
-  if (!settings.bindings.some(binding=>binding.name===name && binding.type==='secret_text')) throw new Error('Private origin credential binding was not preserved');
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const record = async value => {
+    console.log(JSON.stringify(value));
+    if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY,
+      `\n\`\`\`json\n${JSON.stringify(value,null,2)}\n\`\`\`\n`);
+  };
+  try { await record(await publishFrontend({onSnapshot:record})); }
+  catch (error) {
+    console.error(error.message);
+    if (error.report) await record(error.report).catch(() => {});
+    process.exitCode = 1;
+  }
 }
-const report = {worker,release,assets:Object.keys(manifest).length,
-  static_bytes:Object.values(manifest).reduce((sum,value)=>sum+value.size,0),deployment_id:deployed.deployment_id};
-console.log(JSON.stringify(report));
-if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY,
-  `Deployed **${worker}** from commit \`${release}\`.\n\nAssets: ${report.assets}; bytes: ${report.static_bytes}.\n`);

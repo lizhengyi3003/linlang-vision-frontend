@@ -39,6 +39,8 @@ jobs:
         run: npm ci
       - name: Test offline and recovery behavior
         run: node --test tests/offline.test.mjs
+      - name: Test gateway and native release safety
+        run: node --test cloudflare/worker.test.mjs cloudflare/release-safety.test.mjs cloudflare/publish.test.mjs
       - name: Typecheck and build
         run: npm run build
       - name: Upload frontend build

@@ -1,0 +1,259 @@
+import test, {after} from 'node:test';
+import assert from 'node:assert/strict';
+import {resolve, join} from 'node:path';
+import {readFileSync} from 'node:fs';
+import {runInNewContext} from 'node:vm';
+import {publishFrontend} from './publish.mjs';
+
+const realFetch = globalThis.fetch;
+globalThis.fetch = () => { throw new Error('Real network disabled in publisher tests'); };
+after(() => { globalThis.fetch = realFetch; });
+const sha = 'a'.repeat(40), oldSha = 'b'.repeat(40), oldSha2 = 'c'.repeat(40);
+const ids = {old:'11111111-1111-4111-8111-111111111111', old2:'22222222-2222-4222-8222-222222222222',
+  next:'33333333-3333-4333-8333-333333333333', other:'44444444-4444-4444-8444-444444444444',
+  before:'55555555-5555-4555-8555-555555555555', published:'66666666-6666-4666-8666-666666666666',
+  restored:'77777777-7777-4777-8777-777777777777', intervening:'88888888-8888-4888-8888-888888888888'};
+const secretNames = ['CF_ACCESS_CLIENT_ID','CF_ACCESS_CLIENT_SECRET','EXISTING_OTHER_SECRET'];
+const bindings = release => [...secretNames.map(name => ({name,type:'secret_text'})), {type:'plain_text',name:'FRONTEND_RELEASE',text:release}];
+const assetConfig = {not_found_handling:'none',html_handling:'auto-trailing-slash',run_worker_first:['/api','/api/*','/ws','/ws/*','/_service','/_service/*']};
+const status = () => ({site:'online',home:'unreachable',api:'unavailable',models:{face:'unknown',object:'unknown'},camera:'offline',checked_at:1000,age_ms:0,stale:false});
+const response = result => Response.json({success:true,result});
+function fixture(options = {}) {
+  const env = {CLOUDFLARE_API_TOKEN:'fake-cf-token',CLOUDFLARE_ACCOUNT_ID:'d'.repeat(32),CLOUDFLARE_WORKER_NAME:'class-vision-edge',
+    GH_TOKEN:'fake-readonly-gh-token',GITHUB_REPOSITORY:'lizhengyi3003/linlang-vision-frontend',RELEASE_SHA:sha,
+    PUBLIC_SITE_URL:'https://vision.feichuan.ltd',ASSETS_DIRECTORY:resolve('fixture-assets'),...options.env};
+  const previousVersions = options.split ? [{version_id:ids.old,percentage:85},{version_id:ids.old2,percentage:15}] : [{version_id:ids.old,percentage:100}];
+  const before = {id:ids.before,strategy:'percentage',versions:previousVersions,annotations:{}};
+  const other = {id:ids.intervening,strategy:'percentage',versions:[{version_id:ids.other,percentage:100}],annotations:{'workers/message':'another publisher'}};
+  const state = {active:structuredClone(before),events:[],snapshots:[],deploymentPosts:[],health:[],mainChecks:0,uploaded:false,assetUploads:0,cfCalls:0};
+  const root = env.ASSETS_DIRECTORY;
+  const files = new Map([[join(root,'index.html'),Buffer.from('<html>fixture</html>')],[join(root,'assets','fixture.js'),Buffer.from('fixture')]]);
+  const entry = (name,directory=false) => ({name,isDirectory:()=>directory,isSymbolicLink:()=>false});
+  const io = {
+    async readdir(directory) {
+      if (directory === root) return [entry('index.html'),entry('assets',true),...(options.hidden ? [entry('.env')] : [])];
+      if (directory === join(root,'assets')) return [entry('fixture.js')];
+      throw new Error('Unexpected fixture directory');
+    },
+    async readFile(file) {
+      if (files.has(file)) return files.get(file);
+      if (file.endsWith('metadata.json')) return JSON.stringify({main_module:'worker.mjs',bindings:[{type:'plain_text',name:'PUBLIC_ORIGIN',text:env.PUBLIC_SITE_URL}],assets:{config:structuredClone(assetConfig)}});
+      if (file.endsWith('_headers')) return "/*\n  Content-Security-Policy: default-src 'self'\n";
+      if (file.endsWith('worker.mjs')) return 'export default {fetch(){return new Response()}}';
+      throw new Error('Unexpected fixture file');
+    },
+  };
+  const publicCheck = async args => {
+    assert.equal(args.origin, 'https://vision.feichuan.ltd');
+    state.health.push(args.sha);
+    if (args.sha === sha) {
+      if (options.interveneOnHealth) state.active = structuredClone(other);
+      if (options.redeploySameVersionOnHealth) state.active = {...state.active,id:ids.intervening};
+      if (options.failNewHealth || options.interveneOnHealth || options.redeploySameVersionOnHealth) throw new Error('Simulated public verification failure');
+    } else {
+      if (options.failOldHealth) throw new Error('Previous release is unhealthy');
+      if (options.wrongOldHealthSha) return {verified:true,release:sha};
+      if (options.interveneDuringRecovery) state.active = structuredClone(other);
+    }
+    return {verified:true,release:args.sha,home:'unreachable'};
+  };
+  const mainCheck = async args => {
+    assert.equal(args.repository,env.GITHUB_REPOSITORY); assert.equal(args.token,env.GH_TOKEN); assert.equal(args.sha,sha);
+    state.events.push('main-check'); state.mainChecks++;
+    if (options.mainFailureAt === state.mainChecks) throw new Error('GitHub main ref unavailable');
+    return options.mainAnswers?.[state.mainChecks-1] ?? true;
+  };
+  const fetchImpl = async (url, init) => {
+    const target = new URL(url), method = init.method;
+    if (target.hostname === 'api.github.com') {
+      assert.equal(method,'GET'); assert.equal(new Headers(init.headers).get('authorization'),`Bearer ${env.GH_TOKEN}`);
+      assert.equal(target.pathname,`/repos/${env.GITHUB_REPOSITORY}/git/ref/heads/main`); assert.equal(init.redirect,'manual');
+      state.mainChecks++; state.events.push('main-check');
+      return Response.json({ref:'refs/heads/main',object:{type:'commit',sha}});
+    }
+    if (target.origin === env.PUBLIC_SITE_URL) {
+      assert.equal(method,'GET'); assert.equal(init.credentials,'omit');
+      assert.equal(new Headers(init.headers).has('authorization'),false); assert.equal(new Headers(init.headers).has('cookie'),false);
+      return target.pathname === '/_service/status' ? Response.json(status()) : new Response('<html>release</html>',{headers:{'Content-Type':'text/html','X-Class-Release':sha,'Content-Security-Policy':"default-src 'self'"}});
+    }
+    assert.equal(target.origin,'https://api.cloudflare.com'); assert.equal(init.redirect,'error'); assert.equal(init.credentials,'omit');
+    const uploadBucket = target.pathname.endsWith('/workers/assets/upload');
+    assert.equal(new Headers(init.headers).get('authorization'),`Bearer ${uploadBucket ? 'fake-asset-jwt' : env.CLOUDFLARE_API_TOKEN}`);
+    assert.equal(new Headers(init.headers).get('authorization').includes(env.GH_TOKEN),false);
+    state.cfCalls++;
+    const prefix = `/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}`;
+    assert.ok(target.pathname.startsWith(prefix));
+    const p = target.pathname.slice(prefix.length), script = '/workers/scripts/class-vision-edge';
+    state.events.push(`${method} ${p}`);
+    if (p === script+'/deployments' && method === 'GET') {
+      if (options.interveneBeforePublish && state.uploaded && !state.deploymentPosts.length) state.active = structuredClone(other);
+      return response({deployments:[state.active]});
+    }
+    if (p === script+'/settings' && method === 'GET') return response({bindings:bindings(options.staleSettings ? sha : oldSha)});
+    if (p.startsWith(script+'/versions/') && method === 'GET') {
+      const id = p.split('/').at(-1);
+      const release = id === ids.next ? sha : id === ids.old2 ? oldSha2 : oldSha;
+      let values = bindings(release);
+      if (options.lostSecret && id === ids.next) values = values.filter(b => b.name !== 'EXISTING_OTHER_SECRET');
+      if (options.invalidBaseline && id === ids.old) values = values.filter(b => b.name !== 'FRONTEND_RELEASE');
+      if (options.badRestoredBinding && id === ids.old && state.deploymentPosts.length > 1) values = bindings(sha);
+      return response({id,resources:{bindings:values}});
+    }
+    if (p === script+'/assets-upload-session' && method === 'POST') {
+      if (options.failAssets) throw new Error('Transport error containing fake-cf-token');
+      const body = JSON.parse(init.body); state.manifest = body.manifest;
+      return response({jwt:'fake-asset-jwt',buckets:options.bucket ? [Object.values(body.manifest).map(v=>v.hash)] : []});
+    }
+    if (p === '/workers/assets/upload' && method === 'POST') {
+      state.assetUploads++;
+      assert.equal(target.search,'?base64=true'); assert.ok(init.body instanceof FormData);
+      return response({jwt:'fake-completion-jwt'});
+    }
+    if (p === script+'/versions' && method === 'POST') {
+      if (options.failVersionUpload) throw new Error('Upload failed');
+      assert.ok(init.body instanceof FormData);
+      state.metadata = JSON.parse(await init.body.get('metadata').text());
+      assert.deepEqual(state.metadata.keep_bindings,['secret_text']);
+      assert.deepEqual(state.metadata.assets.config.run_worker_first,assetConfig.run_worker_first);
+      assert.equal(state.metadata.assets.config.not_found_handling,'none');
+      assert.match(state.metadata.assets.config._headers,new RegExp('X-Class-Release: '+sha));
+      assert.equal(state.metadata.bindings.filter(b=>b.name==='FRONTEND_RELEASE').length,1);
+      assert.equal(state.metadata.bindings.some(b=>secretNames.includes(b.name)),false);
+      state.uploaded = true;
+      return response({id:ids.next,resources:{bindings:bindings(sha)}});
+    }
+    if (p === script+'/deployments' && method === 'POST') {
+      const body = JSON.parse(init.body); state.deploymentPosts.push(body);
+      if (state.deploymentPosts.length === 1) {
+        if (options.rejectPublish) throw new Error('Publish failed before mutation');
+        state.active = {id:ids.published,...body};
+        if (options.losePublishAck) throw new Error('Response lost after mutation');
+      } else {
+        if (options.failRollback) throw new Error('Restore failed');
+        state.active = {id:ids.restored,...body};
+      }
+      return response(state.active);
+    }
+    throw new Error(`Unexpected mock request ${method} ${p}`);
+  };
+  const run = () => publishFrontend({env,io,fetchImpl,onSnapshot:async value=>state.snapshots.push(value),
+    ...(options.realGuards ? {} : {mainCheck,releaseCheck:publicCheck})});
+  return {state,run,env,before};
+}
+
+test('successful release uses two main checks, inactive version upload and explicit native deployment', async () => {
+  const f = fixture({bucket:true}); const report = await f.run();
+  assert.equal(report.status,'verified'); assert.equal(report.public_health.home,'unreachable');
+  assert.equal(f.state.mainChecks,2); assert.equal(f.state.deploymentPosts.length,1); assert.equal(f.state.assetUploads,1);
+  const events=f.state.events, first=events.indexOf('main-check'), second=events.lastIndexOf('main-check');
+  assert.ok(first < events.indexOf('POST /workers/scripts/class-vision-edge/assets-upload-session'));
+  assert.ok(events.indexOf('POST /workers/scripts/class-vision-edge/versions') < second);
+  assert.ok(second < events.indexOf('POST /workers/scripts/class-vision-edge/deployments'));
+  assert.deepEqual(f.state.deploymentPosts[0].versions,[{version_id:ids.next,percentage:100}]);
+  assert.equal(f.state.snapshots[0].previous.releases[0].release,oldSha);
+  assert.deepEqual(f.state.health,[sha]);
+});
+
+test('real safety helper integration keeps GitHub/Cloudflare/public credentials separated using only mocks', async () => {
+  const f=fixture({realGuards:true}); const report=await f.run();
+  assert.equal(report.status,'verified'); assert.equal(f.state.mainChecks,2); assert.equal(report.public_health.home,'unreachable');
+});
+
+test('old main before upload skips without Cloudflare requests or rollback', async () => {
+  const f=fixture({mainAnswers:[false]}); const report=await f.run();
+  assert.equal(report.reason,'main-moved-before-upload'); assert.equal(f.state.cfCalls,0); assert.equal(f.state.deploymentPosts.length,0);
+});
+
+test('main advancing after upload leaves an inactive version, never publishes or rolls back', async () => {
+  const f=fixture({mainAnswers:[true,false]}); const report=await f.run();
+  assert.equal(report.reason,'main-moved-before-deploy'); assert.equal(f.state.uploaded,true); assert.equal(f.state.deploymentPosts.length,0); assert.equal(f.state.active.id,ids.before);
+});
+
+test('trusted workflow rejects a stale run before checking out an old publisher', () => {
+  const yaml=readFileSync(new URL('../.github/workflows/deploy.yml',import.meta.url),'utf8');
+  const block=yaml.match(/node <<'NODE'\r?\n([\s\S]*?)\r?\n\s*NODE/)[1];
+  const run={id:42,conclusion:'success',head_branch:'main',event:'push',head_repository:{id:7},
+    repository:{full_name:'lizhengyi3003/linlang-vision-frontend'},path:'.github/workflows/ci.yml',head_sha:sha};
+  let output='';
+  const env={RUNNER_TEMP:'fixture',GITHUB_OUTPUT:'output',EXPECTED_REPOSITORY:run.repository.full_name,
+    CURRENT_REPOSITORY:run.repository.full_name,EXPECTED_REPOSITORY_ID:'7'};
+  const execute=tip=>runInNewContext(block,{process:{env},require:name=>{
+    assert.equal(name,'node:fs'); return {
+      readFileSync:file=>JSON.stringify(file.endsWith('frontend-source-run.json')?run:{ref:'refs/heads/main',object:{sha:tip}}),
+      appendFileSync:(_file,text)=>{output+=text;},
+    };
+  }});
+  assert.throws(()=>execute(oldSha),/no longer current main/); assert.equal(output,'');
+  execute(sha); assert.equal(output,`sha=${sha}\nrun_id=42\n`);
+  output=''; run.event='pull_request'; assert.throws(()=>execute(sha),/Untrusted/); assert.equal(output,'');
+});
+
+test('GitHub check failure after upload does not publish or restore anyone', async () => {
+  const f=fixture({mainFailureAt:2}); await assert.rejects(f.run(),/main ref unavailable/);
+  assert.equal(f.state.uploaded,true); assert.equal(f.state.deploymentPosts.length,0); assert.equal(f.state.active.id,ids.before);
+});
+
+test('configuration and static artifact guards fail before any write', async t => {
+  for (const env of [{PUBLIC_SITE_URL:'https://unapproved.invalid'},{GH_TOKEN:''},{GITHUB_REPOSITORY:'other/repo'},{RELEASE_SHA:'bad'}]) await t.test(JSON.stringify(Object.keys(env)),async()=>{
+    const f=fixture({env}); await assert.rejects(f.run()); assert.equal(f.state.cfCalls,0);
+  });
+  const f=fixture({hidden:true}); await assert.rejects(f.run(),/Hidden files/); assert.equal(f.state.cfCalls,0);
+});
+
+test('missing previous release prevents an unrecoverable publish', async () => {
+  const f=fixture({invalidBaseline:true}); await assert.rejects(f.run(),/INVALID_RELEASE_BINDING/); assert.equal(f.state.uploaded,false); assert.equal(f.state.deploymentPosts.length,0);
+});
+
+test('assets/upload failures do not roll back a version that was never published', async t => {
+  for (const options of [{failAssets:true},{failVersionUpload:true},{lostSecret:true}]) await t.test(JSON.stringify(options),async()=>{
+    const f=fixture(options); await assert.rejects(f.run(),e=>!e.message.includes(f.env.CLOUDFLARE_API_TOKEN));
+    assert.equal(f.state.deploymentPosts.length,0); assert.equal(f.state.active.id,ids.before);
+  });
+});
+
+test('another native deployment appearing before publish is not overwritten or rolled back', async () => {
+  const f=fixture({interveneBeforePublish:true}); await assert.rejects(f.run(),/BASELINE_CHANGED_BEFORE_PUBLISH/);
+  assert.equal(f.state.deploymentPosts.length,0); assert.equal(f.state.active.id,ids.intervening);
+});
+
+test('verification failure restores the exact previous percentage split and checks every prior SHA, but still fails Actions', async () => {
+  const f=fixture({split:true,staleSettings:true,failNewHealth:true});
+  await assert.rejects(f.run(),error=>{
+    assert.equal(error.code,'PUBLISH_OR_VERIFICATION_FAILED'); assert.equal(error.report.rollback.status,'verified');
+    assert.deepEqual(error.report.rollback.versions,f.before.versions); return true;
+  });
+  assert.deepEqual(f.state.deploymentPosts[1].versions,f.before.versions);
+  assert.deepEqual(new Set(f.state.health),new Set([sha,oldSha,oldSha2]));
+  assert.equal(f.state.active.id,ids.restored);
+});
+
+test('a rejected publication with no mutation never issues a rollback write', async () => {
+  const f=fixture({rejectPublish:true});
+  await assert.rejects(f.run(),e=>e.report.rollback.status==='skipped-not-owner');
+  assert.equal(f.state.deploymentPosts.length,1); assert.equal(f.state.active.id,ids.before);
+});
+
+test('lost publish acknowledgement reconciles only its own unique version and marker before recovery', async () => {
+  const f=fixture({losePublishAck:true});
+  await assert.rejects(f.run(),e=>e.report.rollback.status==='verified');
+  assert.equal(f.state.deploymentPosts.length,2); assert.equal(f.state.active.id,ids.restored);
+});
+
+test('a newer deployment taking over during failed verification is never rolled back', async () => {
+  const f=fixture({interveneOnHealth:true});
+  await assert.rejects(f.run(),e=>e.report.rollback.status==='skipped-not-owner');
+  assert.equal(f.state.deploymentPosts.length,1); assert.equal(f.state.active.id,ids.intervening);
+});
+
+test('even a different deployment reusing our version/marker is not owned once its deployment ID changes', async () => {
+  const f=fixture({redeploySameVersionOnHealth:true});
+  await assert.rejects(f.run(),e=>e.report.rollback.status==='skipped-not-owner');
+  assert.equal(f.state.deploymentPosts.length,1); assert.equal(f.state.active.id,ids.intervening);
+});
+
+test('rollback write, restored binding, old health or post-health ownership failures remain explicit failures', async t => {
+  for (const options of [{failRollback:true},{badRestoredBinding:true},{failOldHealth:true},{wrongOldHealthSha:true},{interveneDuringRecovery:true}]) await t.test(JSON.stringify(options),async()=>{
+    const f=fixture({failNewHealth:true,...options}); await assert.rejects(f.run(),e=>e.report.rollback.status==='failed');
+    assert.equal(f.state.deploymentPosts.length,2);
+  });
+});

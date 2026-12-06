@@ -30,7 +30,7 @@ tests/offline.test.mjs  离线、认证、取消、恢复及预览限频测试
 
 ## 同源运行契约
 
-前端按站点根路径部署，使用 hash 路由，如 `/#/records`，无需把所有未知路径回退到 `index.html`。
+前端按站点根路径部署，使用 hash 路由，如 `/#records`，无需把所有未知路径回退到 `index.html`。
 
 | 路径 | 用途与入口要求 |
 | --- | --- |
@@ -92,7 +92,50 @@ tests/offline.test.mjs  离线、认证、取消、恢复及预览限频测试
 
 全部检查成功后上传 `dist/`，制品名称固定为 **frontend-dist**，保留 **7 天**。制品根包含 `index.html` 和 `assets/`，不包含后端、模型、凭据或 `node_modules`。
 
-部署工作流由部署负责人编写，须独立验证本仓库、main、成功结论和确切 `head_sha`，仅使用相应 CI run 的制品；PR 产生的成功制品不构成生产发布授权。构建 CI 不使用生产 Secrets，也不包含发布步骤。
+发布链为用户自有 `lizhengyi3003/linlang-vision-frontend` 的 **Frontend CI → Deploy Cloudflare**。部署工作流独立验证本仓库、main、成功结论和确切 `head_sha`，仅消费对应成功 CI run 的 `frontend-dist` 制品；PR 产生的成功制品不构成生产发布授权。构建 CI 不使用生产 Secrets，也不包含发布步骤。
+
+前后端仓库当前均为用户自有 **private** 仓库（后端为 `lizhengyi3003/linlang-vision-backend`）。旧训练平台仓库仅作保留来源，不参与推送或 Cloudflare 构建。根据部署负责人交接，实际发布使用 GitHub Actions，Cloudflare 原生 Workers Builds 连接为 `[]`，无训练仓库关联，也没有第二条原生 Git 自动发布入口。本次文档任务不变更仓库可见性或部署关联。
+
+前端部署仅使用 GitHub Secret `CLOUDFLARE_API_TOKEN`，权限限定为指定 Cloudflare 账户的 **Workers Scripts Write**；GitHub vars 为 `ACCOUNT_ID`、`WORKER_NAME`。此发布身份到期日为 **2027-12-06**，应在到期前轮换。不向此工作流放入模型 API key、Access service token 值、DNS 或账单权限。
+
+部署负责人提供的 2026-12-06 成功记录如下；这些属于交接证据，本次浏览器 QA 不重复执行发布：
+
+| 项目 | 已交接标识 |
+| --- | --- |
+| main 源码 SHA | `eeb63ba6bbc181096cdb24abc0fd1eb4b149e8ea` |
+| Frontend CI run | `47629548083`，success |
+| Deploy Cloudflare run | `47629585033`，success |
+| GitHub 构建制品 | `frontend-dist`，195270 字节；HTML 经 LF 归一化 |
+| 构建 JS SHA256 | `ae751f62614a9d41b9526866a0c15d3395de35f0eca351a1aec08f21c71b1312` |
+| Cloudflare version | `8959388b-1e16-4f0c-8b20-3c730195971d` |
+
+当前已核实套餐为 **Workers Free**，动态调用限额 **100000 次／UTC 日**由账户内项目共享，不是 Class 独享预算。静态资源使用 Workers Static Assets 原生直出，避免全站先运行 Worker；首期不新增 Durable Objects、R2、D1、KV 或 Queues 等运行依赖。既有账户资源不因本项目自动迁移、删除或新购额度。
+
+## 隔离的离线登录浏览器 QA
+
+`cloudflare/browser-offline-smoke.cjs` 可复用已安装的 Playwright，以全新 Edge profile 检查离线界面。`QA_SCENARIO=login` 只执行新增的虚构账号登录提交测试；`shell` 保留已有 root/hash 打开场景，`all` 为两者（默认）。
+
+本地制品模式示例（PowerShell）：
+
+```powershell
+$env:QA_PLAYWRIGHT_MODULE = 'D:/project/web/dsh-market/frontend/node_modules/@playwright/test'
+$env:QA_DIST = 'D:/project/class/2026-shixun/.vm-migration/deploy-20261206-155348/github-frontend-eeb63ba'
+$env:QA_OUTPUT = 'D:/project/class/2026-shixun/.vm-migration/deploy-20261206-155348/browser-qa'
+$env:QA_SCENARIO = 'login'
+Remove-Item Env:QA_URL -ErrorAction SilentlyContinue
+node cloudflare/browser-offline-smoke.cjs
+```
+
+未来公开静态入口可用后，可用同一脚本验证其静态资源；URL 必须是无凭据、无路径/query/hash 的 HTTP(S) origin：
+
+```powershell
+$env:QA_URL = 'https://vision.feichuan.ltd'
+node cloudflare/browser-offline-smoke.cjs
+```
+
+`QA_URL` 模式只在该新浏览器上下文模拟 `/_service/status` 为 HOME 不可达、`/api` 为 503；业务请求即使意外发起也会被拦截，WebSocket 被隔离且摄像头调用被拒绝，不向真实 HOME 提交账号或模型请求。测试只填脚本内的虚构凭据，检查可见的 `role=alert` 不可达提示、登录壳继续可见、零业务请求/写入、零摄像头/WS 尝试和零未捕获页面异常。报告与截图写到 `QA_OUTPUT`，明确标记 `simulationOnly: true` 和 `realHomeShutdownTested: false`。
+
+2026-12-06 新增登录场景已分别在上述 GitHub 制品的本地模式、`QA_URL` 指向独立本地静态 fixture 的模式通过：不可达 `role=alert` 可见，业务请求/写入、WS/摄像头尝试、页面异常均为 0。URL 模式的 fixture 另外确认只收到 3 个静态请求，未收到状态/API/WS 请求。两次均使用全新 Edge profile，仅运行 `login` 场景；未来公网域名、真实 HOME 关机或公网长链路不在此次证据范围内。
 
 ## 当前验证范围
 
