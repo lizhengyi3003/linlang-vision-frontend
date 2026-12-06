@@ -1,0 +1,22 @@
+{
+  "main_module": "worker.mjs",
+  "compatibility_date": "2026-12-06",
+  "bindings": [
+    {"type": "plain_text", "name": "PUBLIC_ORIGIN", "text": "https://vision.feichuan.ltd"},
+    {"type": "plain_text", "name": "ORIGIN_URL", "text": "https://origin-vision.feichuan.ltd"}
+  ],
+  "assets": {
+    "config": {
+      "html_handling": "auto-trailing-slash",
+      "not_found_handling": "none",
+      "run_worker_first": ["/api", "/api/*", "/ws", "/ws/*", "/_service", "/_service/*"]
+    }
+  },
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 0.01,
+    "redact_query_string": true,
+    "logs": {"enabled": true, "invocation_logs": true, "head_sampling_rate": 0.01},
+    "traces": {"enabled": true, "head_sampling_rate": 0.01}
+  }
+}

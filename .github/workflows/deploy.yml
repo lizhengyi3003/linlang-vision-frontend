@@ -1,0 +1,72 @@
+name: Deploy Cloudflare
+
+on:
+  workflow_run:
+    workflows: [Frontend CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Successful Frontend CI run ID on main
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: linlang-vision-cloudflare-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Validate CI source and commit
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
+          EXPECTED_REPOSITORY: ${{ github.repository }}
+          EXPECTED_REPOSITORY_ID: ${{ github.repository_id }}
+        run: |
+          set -euo pipefail
+          [[ "$INPUT_RUN_ID" =~ ^[0-9]+$ ]]
+          gh api "repos/$EXPECTED_REPOSITORY/actions/runs/$INPUT_RUN_ID" > "$RUNNER_TEMP/frontend-source-run.json"
+          node <<'NODE'
+          const fs = require('node:fs');
+          const run = JSON.parse(fs.readFileSync(`${process.env.RUNNER_TEMP}/frontend-source-run.json`, 'utf8'));
+          if (run.conclusion !== 'success' || run.head_branch !== 'main'
+            || !['push', 'workflow_dispatch'].includes(run.event)
+            || String(run.head_repository?.id) !== process.env.EXPECTED_REPOSITORY_ID
+            || run.repository?.full_name !== process.env.EXPECTED_REPOSITORY
+            || run.path?.split('@')[0] !== '.github/workflows/ci.yml'
+            || !/^[a-f0-9]{40}$/.test(run.head_sha)) throw new Error('Untrusted or unsuccessful CI source');
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `sha=${run.head_sha}\nrun_id=${run.id}\n`);
+          NODE
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ steps.source.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24.19.0
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        with:
+          name: frontend-dist
+          path: dist
+          run-id: ${{ steps.source.outputs.run_id }}
+          github-token: ${{ github.token }}
+      - name: Publish native assets and gateway
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_WORKER_NAME: ${{ vars.CLOUDFLARE_WORKER_NAME }}
+          RELEASE_SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          node --test cloudflare/worker.test.mjs
+          node cloudflare/publish.mjs

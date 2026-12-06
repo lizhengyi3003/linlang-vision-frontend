@@ -1,0 +1,383 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {createRequire} from 'node:module';
+import {pathToFileURL} from 'node:url';
+import {resolve} from 'node:path';
+import ts from 'typescript';
+import {parse, compileScript} from '@vue/compiler-sfc';
+import * as Vue from 'vue';
+import {renderToString} from '@vue/server-renderer';
+
+const require = createRequire(import.meta.url);
+const vueURL = pathToFileURL(require.resolve('vue')).href;
+const root = resolve(import.meta.dirname, '..');
+let serial = 0;
+const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); await new Promise(setImmediate); };
+const ready = () => ({site: 'online', home: 'reachable', api: 'ready', models: {face: 'ready', object: 'ready'}, camera: 'offline', checked_at: Date.now() / 1000, age_ms: 0, stale: false});
+const offline = () => ({...ready(), home: 'unreachable', api: 'unavailable', models: {face: 'unknown', object: 'unknown'}, camera: 'unknown'});
+const user = {id: 'test-admin', username: 'test-admin', role: '管理员', role_id: 'administrator', permissions: ['camera.read', 'camera.publish', 'subjects.read', 'subjects.write', 'alerts.read', 'agent.use']};
+const json = (value, status = 200) => new Response(JSON.stringify(value), {status, headers: {'Content-Type': 'application/json'}});
+
+class Clock {
+  now = 1000000; next = 0; timers = new Map();
+  timeout = (fn, delay = 0) => {const id = ++this.next; this.timers.set(id, {fn, at: this.now + delay}); return id;};
+  interval = (fn, delay) => {const id = ++this.next; this.timers.set(id, {fn, at: this.now + delay, repeat: delay}); return id;};
+  clear = id => this.timers.delete(id);
+  async advance(ms) {
+    const end = this.now + ms;
+    for (let n = 0; n < 10000; n++) {
+      const entry = [...this.timers.entries()].filter(([, t]) => t.at <= end).sort((a, b) => a[1].at - b[1].at)[0];
+      if (!entry) break;
+      const [id, timer] = entry; this.now = timer.at;
+      if (timer.repeat) timer.at += timer.repeat; else this.timers.delete(id);
+      timer.fn(); await flush();
+    }
+    this.now = end; await flush();
+  }
+}
+function environment(handler) {
+  const clock = new Clock(), saved = new Map(), calls = [], streams = [], sockets = [], events = [];
+  const install = (key, value) => {saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key)); Object.defineProperty(globalThis, key, {configurable: true, writable: true, value});};
+  const now = Date.now; Date.now = () => clock.now;
+  const document = new EventTarget(); document.visibilityState = 'visible';
+  document.createElement = type => type === 'video'
+    ? {readyState: 2, videoWidth: 1280, videoHeight: 720, srcObject: null, play: async () => {}}
+    : {width: 0, height: 0, getContext: () => ({fillRect() {}, drawImage() {}}), toBlob: callback => callback(new Blob(['frame'], {type: 'image/jpeg'}))};
+  const window = new EventTarget(); Object.assign(window, {setTimeout: clock.timeout, clearTimeout: clock.clear, setInterval: clock.interval, clearInterval: clock.clear, confirm: () => true});
+  const storage = new Map();
+  class EventSourceMock {
+    constructor(url) {this.url = url; this.listeners = new Map(); this.closed = false; events.push(this);}
+    addEventListener(name, fn) {this.listeners.set(name, fn);}
+    close() {this.closed = true;}
+    message(value) {this.onmessage?.({data: typeof value === 'string' ? value : JSON.stringify(value)});}
+    error() {this.onerror?.({});}
+  }
+  class SocketMock {
+    static OPEN = 1;
+    constructor(url) {this.url = url; this.readyState = 0; this.bufferedAmount = 0; this.sent = []; sockets.push(this);}
+    open() {this.readyState = 1; this.onopen?.();}
+    send(value) {this.sent.push(value); queueMicrotask(() => this.onmessage?.({data: 'ack'}));}
+    close(code = 1000) {this.readyState = 3; queueMicrotask(() => this.onclose?.({code}));}
+    drop() {this.readyState = 3; this.onclose?.({code: 1006});}
+  }
+  const media = () => {const track = {stopped: false, stop() {this.stopped = true;}, addEventListener() {}, getSettings: () => ({deviceId: 'test-camera'})}; const stream = {track, getTracks: () => [track], getVideoTracks: () => [track]}; streams.push(stream); return stream;};
+  install('window', window); install('document', document);
+  install('location', {hash: '#dashboard', protocol: 'https:', host: 'vision.test'});
+  install('sessionStorage', {getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key)});
+  install('navigator', {mediaDevices: {enumerateDevices: async () => [], getUserMedia: async () => media()}});
+  install('EventSource', EventSourceMock); install('WebSocket', SocketMock);
+  install('setTimeout', clock.timeout); install('clearTimeout', clock.clear);
+  install('fetch', async (path, init = {}) => {calls.push({path: String(path), init, at: clock.now}); return handler(String(path), init);});
+  return {clock, calls, streams, sockets, events, document, storage, media,
+    restore() {Date.now = now; for (const [key, descriptor] of saved) descriptor ? Object.defineProperty(globalThis, key, descriptor) : delete globalThis[key];},
+  };
+}
+function moduleURL(source, apiURL, cameraURL) {
+  let code = ts.transpileModule(source, {compilerOptions: {target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext}}).outputText;
+  code = code.replace(/from\s*['"]vue['"]/g, 'from ' + JSON.stringify(vueURL));
+  if (apiURL) code = code.replace(/from\s*['"]\.\/api['"]/g, 'from ' + JSON.stringify(apiURL));
+  if (cameraURL) code = code.replace(/from\s*['"]\.\/camera['"]/g, 'from ' + JSON.stringify(cameraURL));
+  code = code.replace(/import\s+(\w+)\s+from\s*['"]\.\/\w+\.vue['"];?/g, 'const $1 = { render: () => null };');
+  code = code.replace(/import\s*\{([^}]+)\}\s*from\s*['"]lucide-vue-next['"];?/g,
+    (_all, names) => 'const ' + names.split(',').map(x => x.trim()).filter(Boolean).map(x => x.split(/\s+as\s+/).at(-1) + ' = {render: () => null}').join(', ') + ';');
+  return 'data:text/javascript;base64,' + Buffer.from(code).toString('base64') + '#' + ++serial;
+}
+async function modules() {
+  const apiURL = moduleURL(readFileSync(resolve(root, 'src/api.ts'), 'utf8'));
+  const api = await import(apiURL);
+  const cameraURL = moduleURL(readFileSync(resolve(root, 'src/camera.ts'), 'utf8'), apiURL);
+  return {api, cameraURL, async component(name, template = false) {
+    const source = readFileSync(resolve(root, 'src', name), 'utf8');
+    const {descriptor} = parse(source, {filename: name});
+    const compiled = compileScript(descriptor, {id: 'test-' + ++serial, inlineTemplate: template});
+    const component = (await import(moduleURL(compiled.content, apiURL, cameraURL))).default;
+    if (!template) component.render = () => null;
+    return component;
+  }};
+}
+const renderer = Vue.createRenderer({
+  createElement: type => ({type, children: [], parent: null}), createText: text => ({text}), createComment: text => ({comment: text}),
+  insert(node, parent) {node.parent = parent; parent.children.push(node);}, remove(node) {if (node.parent) node.parent.children = node.parent.children.filter(x => x !== node);},
+  setText(node, text) {node.text = text;}, setElementText(node, text) {node.text = text;}, patchProp() {}, parentNode: node => node.parent, nextSibling: () => null,
+});
+function mount(component, props = {}) {const app = renderer.createApp(component, props); const vm = app.mount({children: []}); return {state: vm.$.setupState, unmount: () => app.unmount()};}
+function authorize(api) {api.connection.phase = 'ready'; api.connection.managed = true; api.setAuthentication('authenticated');}
+
+test('request budgets distinguish status, ordinary GET, chat/test and uploads', async () => {
+  const env = environment(() => json({}));
+  try {const {api} = await modules(); assert.equal(api.requestTimeout('/api/me'), 15000); assert.equal(api.requestTimeout('/_service/status'), 8000); assert.equal(api.requestTimeout('/api/chat', {method: 'POST'}), 115000); assert.equal(api.requestTimeout('/api/agent/connection/test', {method: 'POST'}), 115000); assert.equal(api.requestTimeout('/api/attachments', {method: 'POST', body: new FormData()}), 120000);} finally {env.restore();}
+});
+
+test('HTML denial and ordinary/model 503 never clear authentication or retry a write', async () => {
+  let mode = 'model';
+  const env = environment(path => path === '/_service/status' ? json(ready()) : mode === 'model' ? json({detail: '模型暂未就绪'}, 503) : new Response('<html>WAF</html>', {status: 403, headers: {'Content-Type': 'text/html'}}));
+  try {
+    const {api} = await modules(); authorize(api); let reset = 0; api.onUnauthorized(() => reset++);
+    await assert.rejects(api.api('/api/chat', {method: 'POST'}), e => e.status === 503 && e.kind === 'http' && e.message === '模型暂未就绪');
+    assert.equal(api.connection.phase, 'ready'); assert.equal(reset, 0);
+    mode = 'waf'; await assert.rejects(api.api('/api/chat', {method: 'POST'}), e => e.status === 403 && e.kind === 'forbidden' && !e.message.includes('<html>'));
+    await flush(); assert.equal(reset, 0); assert.equal(api.connection.auth, 'authenticated');
+    assert.equal(env.calls.filter(c => c.path === '/api/chat').length, 2);
+  } finally {env.restore();}
+});
+
+test('edge error requires status confirmation; readable 422 stays an application error', async () => {
+  let unavailable = false;
+  const env = environment(path => path === '/_service/status' ? json(unavailable ? offline() : ready()) : json({code: 'HOME_UNAVAILABLE', detail: '上游暂不可达'}, 503));
+  try {
+    const {api} = await modules(); authorize(api);
+    await assert.rejects(api.api('/api/chat', {method: 'POST'}), e => e.kind === 'edge'); await flush(); assert.equal(api.connection.phase, 'ready');
+    unavailable = true; await env.clock.advance(1600); await api.probeStatus(); assert.equal(api.connection.phase, 'offline'); assert.equal(api.connection.auth, 'unknown');
+    const writes = env.calls.length; await assert.rejects(api.api('/api/chat', {method: 'POST'}), e => e.kind === 'unavailable'); assert.equal(env.calls.length, writes);
+    authorize(api); globalThis.fetch = async () => json({detail: '公网仅允许已验证星驰 DSH'}, 422);
+    await assert.rejects(api.api('/api/agent/connection/test', {method: 'POST'}), e => e.status === 422 && e.message === '公网仅允许已验证星驰 DSH' && !e.resultUnknown);
+    assert.equal(api.connection.phase, 'ready'); assert.equal(api.connection.auth, 'authenticated');
+  } finally {env.restore();}
+});
+
+test('timeouts include response bodies and cancellation/late replies cannot overwrite a new generation', async () => {
+  let complete;
+  const env = environment(path => path === '/_service/status' ? json(ready()) : new Promise(resolve => {complete = resolve;}));
+  try {
+    const {api} = await modules(); authorize(api);
+    const timed = api.api('/api/chat', {method: 'POST', timeoutMs: 5}); const checked = assert.rejects(timed, e => e.kind === 'timeout' && e.resultUnknown);
+    await env.clock.advance(5); await checked;
+    const old = api.api('/api/subjects'); const discarded = assert.rejects(old, e => e.kind === 'cancelled'); api.invalidateRequests(); await discarded;
+    complete(json([{id: 'old'}])); await flush();
+    const abort = new AbortController(); const pending = api.api('/api/subjects', {signal: abort.signal}); const cancelled = assert.rejects(pending, e => e.kind === 'cancelled' && !e.resultUnknown); abort.abort(); await cancelled;
+    globalThis.fetch = async () => ({ok: true, status: 200, headers: new Headers({'Content-Type': 'application/json'}), json: () => new Promise(() => {})});
+    const body = api.api('/api/subjects', {timeoutMs: 5}); const bodyChecked = assert.rejects(body, e => e.kind === 'timeout'); await flush(); await env.clock.advance(5); await bodyChecked;
+  } finally {env.restore();}
+});
+
+test('status probes are shared, malformed/timeout status is unknown, and backoff is bounded', async () => {
+  let finish;
+  const env = environment(() => new Promise(resolve => {finish = resolve;}));
+  try {
+    const {api} = await modules(); const one = api.probeStatus(), two = api.probeStatus(); assert.equal(one, two); assert.equal(env.calls.length, 1);
+    finish(json({site: 'online'})); await one; assert.equal(api.connection.phase, 'unknown');
+    assert.deepEqual([0, 1, 2, 3, 9].map(n => api.statusDelay(n)), [10000, 20000, 40000, 60000, 60000]);
+    const stop = api.startStatusMonitoring(); await env.clock.advance(2000); const stalled = api.probeStatus(); await env.clock.advance(8000); await stalled; assert.equal(api.connection.phase, 'unknown'); stop();
+  } finally {env.restore();}
+});
+
+test('batch grouping honors the server limit and rejects oversized files before uploading', async () => {
+  const env = environment(() => json({}));
+  try {
+    const {api} = await modules(); const files = Array.from({length: 12}, () => ({size: 10 * 1024 * 1024}));
+    assert.deepEqual(api.uploadBatches(files, 5).map(g => g.length), [5, 5, 2]);
+    assert.deepEqual(api.uploadBatches(files, 40).map(g => g.length), [6, 6]);
+    assert.throws(() => api.uploadBatches(files, 0)); assert.throws(() => api.uploadBatches([{size: 10 * 1024 * 1024 + 1}], 5)); assert.equal(env.calls.length, 0);
+  } finally {env.restore();}
+});
+
+test('initial offline startup settles without /me or realtime connections; recovery validates once', async () => {
+  let home = false;
+  const env = environment(path => path === '/_service/status' ? json(home ? ready() : offline()) : path === '/api/me' ? json(user) : json([]));
+  let mounted;
+  try {
+    const loaded = await modules(); mounted = mount(await loaded.component('App.vue')); await flush();
+    assert.equal(mounted.state.initializing, false); assert.equal(mounted.state.user, null); assert.equal(env.calls.filter(c => c.path === '/api/me').length, 0); assert.equal(env.events.length, 0);
+    home = true; await env.clock.advance(2000); await loaded.api.probeStatus(); await flush();
+    assert.equal(env.calls.filter(c => c.path === '/api/me').length, 1); assert.equal(loaded.api.connection.auth, 'authenticated'); assert.equal(env.events.length, 1);
+    const before = env.calls.filter(c => c.path === '/api/me').length;
+    await Promise.all([loaded.api.probeStatus(), loaded.api.probeStatus()]); await flush(); assert.equal(env.calls.filter(c => c.path === '/api/me').length, before);
+    await env.clock.advance(2000); await loaded.api.probeStatus(); await flush(); assert.equal(env.calls.filter(c => c.path === '/api/me').length, before + 1); assert.equal(env.events.length, 1);
+    assert.equal(env.sockets.length, 0);
+  } finally {mounted?.unmount(); env.restore();}
+});
+
+test('offline logout clears and locks locally; recovery does not silently restore server cookies', async () => {
+  let home = true;
+  const env = environment(path => path === '/_service/status' ? json(home ? ready() : offline()) : path === '/api/me' ? json(user) : json({}));
+  let mounted;
+  try {
+    const loaded = await modules(); mounted = mount(await loaded.component('App.vue')); await flush(); assert.equal(mounted.state.user.id, user.id);
+    home = false; await env.clock.advance(2000); await loaded.api.probeStatus(); await flush();
+    await mounted.state.logout(); assert.equal(mounted.state.user, null); assert.equal(loaded.api.connection.locked, true); assert.match(mounted.state.loginError, /未确认/);
+    assert.equal(env.calls.filter(c => c.path === '/api/logout').length, 0);
+    const before = env.calls.filter(c => c.path === '/api/me').length;
+    home = true; await env.clock.advance(2000); await loaded.api.probeStatus(); await flush();
+    assert.equal(env.calls.filter(c => c.path === '/api/me').length, before); assert.equal(mounted.state.user, null); assert.equal(env.storage.get('linlang-local-lock'), '1');
+  } finally {mounted?.unmount(); env.restore();}
+});
+
+test('401 resets authentication; 403 or /me 503 preserve an unverified existing user', async () => {
+  let response = 200;
+  const env = environment(path => path === '/_service/status' ? json(ready()) : response === 200 ? json(user) : json({detail: 'test denial'}, response));
+  let mounted;
+  try {
+    const loaded = await modules(); mounted = mount(await loaded.component('App.vue')); await flush();
+    response = 503; await mounted.state.refreshUser(); assert.equal(loaded.api.connection.auth, 'unknown'); assert.equal(mounted.state.user.id, user.id);
+    response = 403; await mounted.state.refreshUser(); assert.equal(loaded.api.connection.auth, 'forbidden'); assert.equal(mounted.state.user.id, user.id);
+    response = 401; await mounted.state.refreshUser(); assert.equal(loaded.api.connection.auth, 'anonymous'); assert.equal(mounted.state.user, null);
+  } finally {mounted?.unmount(); env.restore();}
+});
+
+test('camera releases media on failure/offline, never reconnects by itself, capture remains 5fps', async () => {
+  const env = environment(() => json(ready())); let mounted, control;
+  try {
+    const loaded = await modules(); authorize(loaded.api); const {useCamera} = await import(loaded.cameraURL);
+    mounted = mount({setup() {control = useCamera(); return {};}, render: () => null});
+    await control.start(); assert.equal(env.sockets.length, 1); env.sockets[0].open(); await env.clock.advance(1000); assert.equal(env.sockets[0].sent.length, 5);
+    env.sockets[0].drop(); await flush(); assert.equal(env.streams[0].track.stopped, true); assert.equal(control.active.value, false);
+    await env.clock.advance(20000); assert.equal(env.sockets.length, 1);
+    await control.start(); env.sockets[1].open(); loaded.api.connection.phase = 'offline'; await flush(); assert.equal(env.streams[1].track.stopped, true);
+    loaded.api.connection.phase = 'ready'; await env.clock.advance(20000); assert.equal(env.sockets.length, 2);
+  } finally {mounted?.unmount(); env.restore();}
+});
+
+test('Dashboard retains stale alerts, bounds preview to 1fps, pauses hidden preview', async () => {
+  let failAlerts = false;
+  const env = environment(path => path.startsWith('/api/camera/frame') ? new Response('image', {headers: {'Content-Type': 'image/jpeg'}}) : path.startsWith('/api/alerts') ? failAlerts ? json({detail: 'offline'}, 503) : json([{id: 'old-alert', score: 0.9}]) : json(ready()));
+  let mounted;
+  try {
+    const loaded = await modules(); authorize(loaded.api);
+    const camera = {id: 'laptop', state: 'online', frame_version: 1, size: [1280, 720], faces: [], detections: [], fps: 5, mode: 'face', last_session: null};
+    const props = Vue.reactive({camera, counts: {pending: 1, confirmed: 0, dismissed: 0}, canPublish: true, canEnroll: true, liveFresh: true, control: {stop() {}}});
+    mounted = mount(await loaded.component('Dashboard.vue'), props); await flush();
+    for (let i = 2; i <= 26; i++) {props.camera.frame_version = i; await env.clock.advance(200);}
+    const frames = env.calls.filter(c => c.path.startsWith('/api/camera/frame')); assert.ok(frames.length <= 6, 'no more than one preview fetch per second');
+    for (let i = 1; i < frames.length; i++) assert.ok(frames[i].at - frames[i - 1].at >= 1000);
+    loaded.api.connection.visible = false; await flush(); const count = frames.length; await env.clock.advance(5000);
+    assert.equal(env.calls.filter(c => c.path.startsWith('/api/camera/frame')).length, count);
+    loaded.api.connection.visible = true; failAlerts = true; await flush(); await mounted.state.loadAlerts(); assert.equal(mounted.state.recent[0].id, 'old-alert'); assert.equal(mounted.state.recentStale, true);
+  } finally {mounted?.unmount(); env.restore();}
+});
+
+test('recovery waits for chained page GETs before one SSE, including changed permissions', async () => {
+  let home = true, changed = false, immediate = false, finishList, finishDetail;
+  const env = environment(path => {
+    if (path === '/_service/status') return json(home ? ready() : offline());
+    if (path === '/api/me') return json(changed ? {...user, role: '新角色', permissions: user.permissions.filter(p => p !== 'agent.use')} : user);
+    if (path === '/api/camera') return json({state: 'offline', size: [1280, 720], faces: [], detections: [], fps: 0});
+    if (path === '/api/alerts/counts') return json({pending: 2, confirmed: 0, dismissed: 0});
+    if (immediate) return json([]);
+    return new Promise(resolve => {if (path === '/api/subjects') finishList = resolve; else finishDetail = resolve;});
+  });
+  let mounted, stop;
+  try {
+    const loaded = await modules();
+    stop = Vue.watch(() => loaded.api.connection.refreshVersion, () => {
+      void (async () => {await loaded.api.api('/api/subjects'); await loaded.api.api('/api/subjects/a');})().catch(() => {});
+    });
+    mounted = mount(await loaded.component('App.vue')); await flush(); assert.equal(env.events.length, 0); assert.equal(typeof finishList, 'function');
+    finishList(json([])); await flush(); assert.equal(env.events.length, 0); assert.equal(typeof finishDetail, 'function');
+    finishDetail(json({})); await flush(); assert.equal(env.events.length, 1);
+    home = false; await env.clock.advance(2000); await loaded.api.probeStatus(); await flush(); assert.equal(env.events[0].closed, true);
+    home = true; changed = true; immediate = true; await env.clock.advance(2000); await loaded.api.probeStatus(); await flush();
+    assert.equal(env.calls.filter(c => c.path === '/api/me').length, 2); assert.equal(env.events.length, 2); assert.equal(mounted.state.user.role, '新角色'); assert.equal(env.sockets.length, 0);
+  } finally {stop?.(); mounted?.unmount(); env.restore();}
+});
+
+test('SSE errors close native retry, reconnect only once after validation, camera stays manual', async () => {
+  const env = environment(path => path === '/_service/status' ? json(ready()) : path === '/api/me' ? json(user) : json([]));
+  let mounted;
+  try {
+    const loaded = await modules(); mounted = mount(await loaded.component('App.vue')); await flush();
+    await mounted.state.control.start(); env.sockets[0].open(); assert.equal(mounted.state.control.active.value, true);
+    const source = env.events[0]; source.error(); source.error(); await flush(); assert.equal(source.closed, true); assert.equal(env.streams[0].track.stopped, true);
+    source.message('malformed late event'); assert.equal(mounted.state.camera, null);
+    await env.clock.advance(2000); await loaded.api.probeStatus(); await flush(); assert.equal(env.events.length, 2); assert.equal(env.sockets.length, 1); assert.equal(mounted.state.control.active.value, false);
+    await env.clock.advance(16000); assert.equal(env.events[1].closed, true, 'silent initial SSE must have a deadline');
+  } finally {mounted?.unmount(); env.restore();}
+});
+
+test('becoming visible revalidates before page refresh without changing an active capture', async () => {
+  let hold = false, finishMe;
+  const env = environment(path => path === '/_service/status' ? json(ready()) : path === '/api/me' ? hold ? new Promise(resolve => {finishMe = resolve;}) : json(user) : json([]));
+  let mounted;
+  try {
+    const loaded = await modules(); mounted = mount(await loaded.component('App.vue')); await flush();
+    await mounted.state.control.start(); env.sockets[0].open();
+    env.document.visibilityState = 'hidden'; env.document.dispatchEvent(new Event('visibilitychange')); await flush();
+    assert.equal(env.events[0].closed, true); assert.equal(env.streams[0].track.stopped, false);
+    await env.clock.advance(2000); hold = true; env.document.visibilityState = 'visible'; env.document.dispatchEvent(new Event('visibilitychange')); await flush();
+    assert.equal(loaded.api.connection.revalidating, true); assert.equal(env.events.length, 1); assert.equal(env.streams[0].track.stopped, false);
+    const count = env.calls.length; await assert.rejects(loaded.api.api('/api/subjects'), e => e.kind === 'unavailable'); assert.equal(env.calls.length, count);
+    finishMe(json(user)); await flush(); assert.equal(loaded.api.connection.revalidating, false); assert.equal(env.events.length, 2); assert.equal(env.sockets.length, 1); assert.equal(env.streams[0].track.stopped, false);
+  } finally {mounted?.unmount(); env.restore();}
+});
+
+test('late camera permission grant after offline is immediately released', async () => {
+  const env = environment(() => json(ready())); let mounted, control, finish;
+  try {
+    const loaded = await modules(); authorize(loaded.api); const {useCamera} = await import(loaded.cameraURL);
+    globalThis.navigator.mediaDevices.getUserMedia = () => new Promise(resolve => {finish = resolve;});
+    mounted = mount({setup() {control = useCamera(); return {};}, render: () => null});
+    const starting = control.start(); loaded.api.connection.phase = 'offline'; await flush(); const stream = env.media(); finish(stream); await starting;
+    assert.equal(stream.track.stopped, true); assert.equal(control.active.value, false); assert.equal(env.sockets.length, 0);
+  } finally {mounted?.unmount(); env.restore();}
+});
+
+test('Records ignores old selections, pauses polling and never resumes a failed upload batch', async () => {
+  const item = id => ({id, code: id, label: id, notes: '', enabled: true, mode: 'face', active_revision: null, updated_at: 1000});
+  const detail = id => ({...item(id), photos: [], jobs: [], photo_limit: 500, batch_limit: 5});
+  let finishA, finishB, failing = false, batchCalls = 0;
+  const env = environment((path, init) => {
+    if (path === '/api/subjects') return json([item('a'), item('b')]);
+    if (path.endsWith('/photos/batch')) {batchCalls++; return batchCalls === 1 ? json({accepted: Array.from({length: 5}, (_, i) => ({id: String(i), filename: String(i)})), errors: []}) : json({detail: 'upload interrupted'}, 503);}
+    if (failing) return json({detail: 'detail unavailable'}, 503);
+    if (path === '/api/subjects/a') return new Promise(resolve => {finishA = resolve;});
+    if (path === '/api/subjects/b' && !finishB) return new Promise(resolve => {finishB = resolve;});
+    return json(detail('b'));
+  });
+  let mounted;
+  try {
+    const loaded = await modules(); authorize(loaded.api); mounted = mount(await loaded.component('Records.vue'), {editable: true}); await flush();
+    mounted.state.choose('b'); await flush(); finishB(json(detail('b'))); await flush(); finishA(json(detail('a'))); await flush(); assert.equal(mounted.state.selected, 'b'); assert.equal(mounted.state.detail.id, 'b');
+    failing = true; await env.clock.advance(10000); assert.equal(mounted.state.detail.id, 'b'); assert.equal(mounted.state.detailStale, true);
+    loaded.api.connection.phase = 'offline'; const before = env.calls.length; await env.clock.advance(30000); assert.equal(env.calls.length, before);
+    loaded.api.connection.phase = 'ready'; failing = false;
+    const files = Array.from({length: 12}, (_, i) => new File(['image'], i + '.jpg', {type: 'image/jpeg'}));
+    mounted.state.upload({target: {files, value: 'selected'}}); await flush(); await flush();
+    assert.equal(batchCalls, 2); assert.equal(mounted.state.uploadState.processed, 5); assert.match(mounted.state.error, /确认成功/);
+    await env.clock.advance(20000); assert.equal(batchCalls, 2);
+  } finally {mounted?.unmount(); env.restore();}
+});
+
+test('Assistant preserves a cancelled chat draft and displays server public-mode 422 verbatim', async () => {
+  const env = environment((path, init) => {
+    if (path === '/api/chat' && init.method === 'POST') return new Promise(() => {});
+    if (path === '/api/chat') return json([]);
+    if (path === '/api/agent/connection/test') return json({detail: '公网仅允许已验证星驰 DSH'}, 422);
+    return json({configured: true, source: 'account', provider: 'dsh', label: 'Fixture', model: 'fixture', base_url: 'https://example.invalid/v1', api_key_set: true});
+  });
+  let mounted;
+  try {
+    const loaded = await modules(); authorize(loaded.api); mounted = mount(await loaded.component('Assistant.vue'), {canAttach: true, canCapture: true}); await flush();
+    mounted.state.question = '保留这条草稿'; const pending = mounted.state.send(); await flush(); loaded.api.invalidateRequests(); await pending;
+    assert.equal(mounted.state.question, '保留这条草稿'); assert.equal(mounted.state.busy, false); assert.equal(mounted.state.thread.length, 0); assert.match(mounted.state.error, /结果尚未确认/);
+    loaded.api.connection.refreshVersion += 1; await flush(); assert.equal(env.calls.filter(c => c.path === '/api/chat' && c.init.method === 'POST').length, 1);
+    await mounted.state.testConnection(); assert.equal(mounted.state.connectionError, '公网仅允许已验证星驰 DSH'); assert.equal(loaded.api.connection.phase, 'ready');
+  } finally {mounted?.unmount(); env.restore();}
+});
+
+test('the real initial template renders a public shell without waiting for any API', async () => {
+  const env = environment(() => new Promise(() => {}));
+  try {
+    const loaded = await modules(); const App = await loaded.component('App.vue', true);
+    const html = await renderToString(Vue.createSSRApp(App));
+    assert.match(html, /临澜港/); assert.match(html, /登录分析台/); assert.match(html, /服务状态尚未确认/); assert.match(html, /重新检测服务/); assert.equal(env.calls.length, 0);
+  } finally {env.restore();}
+});
+
+test('the real Records template shows unavailable data without opening its editor', async () => {
+  const env = environment(() => new Promise(() => {}));
+  try {
+    const loaded = await modules(); const Records = await loaded.component('Records.vue', true);
+    const html = await renderToString(Vue.createSSRApp(Records, {editable: false}));
+    assert.match(html, /档案数据尚未加载/); assert.match(html, /档案数据暂不可用或尚在加载/);
+    assert.doesNotMatch(html, /暂无人员档案/); assert.doesNotMatch(html, /modal-overlay/); assert.equal(env.calls.length, 0);
+  } finally {env.restore();}
+});
+
+test('malformed realtime numbers are rejected before they reach dashboard renderers', async () => {
+  const env = environment(path => path === '/_service/status' ? json(ready()) : path === '/api/me' ? json(user) : json([])); let mounted;
+  try {
+    const loaded = await modules(); mounted = mount(await loaded.component('App.vue')); await flush();
+    const source = env.events[0]; source.message({camera: {state: 'online', size: [1280, 720], fps: 'not-a-number', detections: [], faces: []}});
+    assert.equal(source.closed, true); assert.equal(loaded.api.connection.lastEventAt, 0); assert.match(loaded.api.connection.notice, /格式异常/);
+  } finally {mounted?.unmount(); env.restore();}
+});
