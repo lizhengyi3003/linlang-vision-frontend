@@ -131,6 +131,21 @@ export async function isCurrentMain({repository, sha, token, fetchImpl = fetch})
   });
 }
 
+/** A single status probe: identical parser/cleanup to the release retry loop.
+ * Exported so byte-limit assertions need not race a tiny wall-clock budget.
+ */
+export async function probePublicStatus({origin,fetchImpl=fetch,deadline=performance.now()+FETCH_TIMEOUT_MS}) {
+  if(origin!==PUBLIC_ORIGIN) throw new TypeError('Public origin is not approved');
+  requireFetch(fetchImpl);
+  const statusUrl=PUBLIC_ORIGIN+'/_service/status';
+  return requestWithin(fetchImpl,statusUrl,{headers:{Accept:'application/json'}},deadline,async(response,signal)=>{
+    checkResponse(response,statusUrl);
+    const data=await boundedJson(response,signal,STATUS_LIMIT);
+    if(!validStatus(data))throw new SafetyError('Invalid public service status schema');
+    return data;
+  });
+}
+
 /** Verify the public static release and the independent status contract.
  * HOME unavailable/unknown and stale status remain valid website states.
  * This checks release observability, not model health or HOME recovery.
@@ -142,7 +157,6 @@ export async function verifyPublicRelease({origin, sha, fetchImpl = fetch, timeo
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || !Number.isFinite(intervalMs) || intervalMs <= 0) throw new TypeError('Timeout and interval must be positive finite milliseconds');
   const deadline = performance.now() + timeoutMs;
   const htmlUrl = `${PUBLIC_ORIGIN}/?release_probe=${release}`;
-  const statusUrl = `${PUBLIC_ORIGIN}/_service/status`;
   let lastFailure = 'No complete verification';
   while (performance.now() < deadline) {
     try {
@@ -152,12 +166,7 @@ export async function verifyPublicRelease({origin, sha, fetchImpl = fetch, timeo
         if (response.headers.get('x-class-release') !== release) throw new SafetyError('Public release SHA does not match');
         if (!response.headers.get('content-security-policy')?.trim()) throw new SafetyError('Missing public content security policy');
       });
-      const status = await requestWithin(fetchImpl, statusUrl, {headers: {Accept: 'application/json'}}, deadline, async (response, signal) => {
-        checkResponse(response, statusUrl);
-        const data = await boundedJson(response, signal, STATUS_LIMIT);
-        if (!validStatus(data)) throw new SafetyError('Invalid public service status schema');
-        return data;
-      });
+      const status = await probePublicStatus({origin:PUBLIC_ORIGIN,fetchImpl,deadline});
       return {verified: true, release, home: status.home, api: status.api, models: {...status.models}, camera: status.camera, checked_at: status.checked_at, age_ms: status.age_ms, stale: status.stale};
     } catch (error) {
       lastFailure = error instanceof SafetyError ? error.message : 'Public verification failed';
