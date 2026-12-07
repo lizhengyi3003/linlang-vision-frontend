@@ -2,6 +2,7 @@ import {validStatus} from './release-safety.mjs';
 
 const ORIGIN='https://vision.feichuan.ltd';
 const SHA=/^[a-f0-9]{40}$/;
+export const OPERATOR_CONFIRMATION_TIMEOUT_MS=15*60*1000;
 const browserCodes=new Set(['UNCLASSIFIED','BROWSER_CHALLENGE_REJECTED','BROWSER_ROOT_NOT_VERIFIED',
   'BROWSER_STATUS_NOT_VERIFIED','BROWSER_TARGET_REJECTED','BROWSER_CHECK_TIMEOUT',
   'BROWSER_RESPONSE_TIMEOUT','BROWSER_RESPONSE_NOT_VERIFIED','BROWSER_PAGE_SCRIPT_ERROR',
@@ -110,18 +111,23 @@ export function createBrowserReleaseVerifier({chromium,confirm,environment=proce
   timeoutMs=90000,intervalMs=3000,now=()=>Date.now(),sleep=ms=>new Promise(r=>setTimeout(r,ms)),onDiagnostic=()=>{},getOperatorState=()=>undefined}) {
   if(typeof chromium?.launch!=='function' || typeof confirm!=='function'
     || typeof onDiagnostic!=='function' || typeof getOperatorState!=='function'
-    || !Number.isFinite(timeoutMs) || timeoutMs<=0 || !Number.isFinite(intervalMs) || intervalMs<=0) throw new TypeError('Invalid browser verifier');
+    || !Number.isFinite(timeoutMs) || timeoutMs<=0 || !Number.isFinite(timeoutMs*2+OPERATOR_CONFIRMATION_TIMEOUT_MS)
+    || !Number.isFinite(intervalMs) || intervalMs<=0) throw new TypeError('Invalid browser verifier');
   return async function verify({origin,sha,purpose='promotion'}) {
     if(origin!==ORIGIN || !textMatches(SHA,sha) || !['promotion','rollback','preflight'].includes(purpose)) fail('BROWSER_TARGET_REJECTED');
     let browser,context,page,challengeSeen=false,pageErrors=0;
     let assetChecks=[],generation=0,headerFailure=false;
     const responseChecks=new Set();
-    const deadline=now()+timeoutMs;
-    const started=deadline-timeoutMs;
+    const started=now();
+    // The overall ceiling is fixed once. Machine checks before and after the
+    // single human question each retain their own short budget; navigation
+    // never inherits the fifteen-minute input allowance.
+    const overallDeadline=started+(purpose==='promotion'?timeoutMs*2+OPERATOR_CONFIRMATION_TIMEOUT_MS:timeoutMs);
+    let deadline=started+timeoutMs;
     let stage='launch',retryCount=0,firstFailure=null,lastFailure=null,loopExhausted=false;
     let operatorState='not_reached',afterConfirmation=false,diagnosticDeliveryFailed=false,observed={};
     const diagnostic=(kind,extra={})=>safeBrowserDiagnostic({kind,stage,purpose,release:sha,generation,
-      retry_count:retryCount,elapsed_ms:Math.max(0,Math.floor(now()-started)),deadline_exhausted:now()>=deadline,
+      retry_count:retryCount,elapsed_ms:Math.max(0,Math.floor(now()-started)),deadline_exhausted:now()>=deadline||now()>=overallDeadline,
       challenge_seen:challengeSeen,operator_state:operatorState,after_confirmation:afterConfirmation,
       diagnostic_delivery_failed:diagnosticDeliveryFailed,observed,...extra});
     const emit=(kind,extra={})=>{
@@ -165,6 +171,7 @@ export function createBrowserReleaseVerifier({chromium,confirm,environment=proce
         observation.then(()=>responseChecks.delete(observation));
       });
       async function drainResponses(){
+        if(now()>=deadline||now()>=overallDeadline)fail('BROWSER_CHECK_TIMEOUT');
         while(responseChecks.size){
           if(now()>=deadline)fail('BROWSER_CHECK_TIMEOUT');
           let timer;
@@ -256,8 +263,9 @@ export function createBrowserReleaseVerifier({chromium,confirm,environment=proce
       if(purpose==='promotion') {
         // Only a trusted local interactive operator can approve this visible
         // page. This is a human confirmation, not browser attestation.
-        const reviewBudget=Math.min(60000,deadline-now()-10000);
-        if(reviewBudget<=0) fail('BROWSER_CHECK_TIMEOUT');
+        const reviewBudget=OPERATOR_CONFIRMATION_TIMEOUT_MS;
+        if(now()>=deadline) fail('BROWSER_CHECK_TIMEOUT');
+        deadline=Math.min(overallDeadline,now()+reviewBudget);
         at('operator-confirm');operatorState='prompted';emit('progress');
         let accepted;
         try {accepted=await confirm({release:sha,origin:ORIGIN,health,timeoutMs:reviewBudget});}
@@ -266,6 +274,10 @@ export function createBrowserReleaseVerifier({chromium,confirm,environment=proce
           // An AbortError name or elapsed total budget is not that evidence.
           let actual;try{actual=getOperatorState();}catch{diagnosticDeliveryFailed=true;}
           operatorState=actual==='input_timeout'?'input_timeout':'input_failed';throw error;
+        } finally {
+          // One transition to the final machine phase, never a retry/reset of
+          // the immutable overall ceiling. The helper owns its full input timer.
+          deadline=Math.min(overallDeadline,now()+timeoutMs);
         }
         if(accepted!==true){operatorState='rejected';fail('BROWSER_OPERATOR_REJECTED');}
         operatorState='confirmed';afterConfirmation=true;emit('progress');
@@ -279,7 +291,9 @@ export function createBrowserReleaseVerifier({chromium,confirm,environment=proce
       at('close');
       await context.close();context=null;
       await drainResponses();
-      at('complete');emit('success');
+      at('complete');
+      if(now()>=deadline||now()>=overallDeadline)fail('BROWSER_CHECK_TIMEOUT');
+      emit('success');
       result.diagnostic_delivery_failed=diagnosticDeliveryFailed;
       return result;
     } catch(error) {

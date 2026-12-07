@@ -45,10 +45,70 @@ function fixture(options={}){
     now:()=>clock,sleep:async ms=>{clock+=ms;},timeoutMs:60000,intervalMs:20000,
     onDiagnostic:options.onDiagnostic,
     getOperatorState:options.getOperatorState,
-    confirm:async()=>{state.prompts++;if(options.confirmError)throw options.confirmError;if(options.challengeDuringConfirm)emitChallenge();
-      return options.confirm?options.confirm():options.confirmed!==false;}});
-  return {state,verify,route:()=>route};
+    confirm:async request=>{state.prompts++;if(options.confirmError)throw options.confirmError;if(options.challengeDuringConfirm)emitChallenge();
+      return options.confirm?options.confirm(request):options.confirmed!==false;}});
+  return {state,verify,route:()=>route,advance:ms=>{clock+=ms;}};
 }
+
+test('15-minute confirmation: the human gets the full budget independently of the machine deadline',async()=>{
+  let offered,preparationDelayed=false;const f=fixture({onDiagnostic:d=>{if(d.stage==='page'&&!preparationDelayed){preparationDelayed=true;f.advance(45000);}},
+    confirm:async request=>{offered=request.timeoutMs;f.advance(11*60000);return true;}});
+  const result=await f.verify({origin,sha});
+  assert.equal(offered,15*60000);assert.ok(offered>10*60000);
+  assert.equal(result.verified,true);assert.equal(result.operator_confirmed,true);
+  assert.equal(f.state.prompts,1);assert.equal(f.state.gotos,2);
+});
+
+test('15-minute confirmation: rejection after eleven minutes stays one rejection, not machine timeout',async()=>{
+  const f=fixture({confirm:async()=>{f.advance(11*60000);return false;}});
+  await assert.rejects(f.verify({origin,sha}),error=>{
+    assert.equal(error.code,'BROWSER_OPERATOR_REJECTED');assert.equal(error.browserDiagnostic.operator_state,'rejected');
+    assert.equal(error.browserDiagnostic.deadline_exhausted,false);return true;
+  });
+  assert.equal(f.state.prompts,1);assert.equal(f.state.gotos,1);
+});
+
+test('15-minute confirmation: actual helper timeout remains separate from the machine budget',async()=>{
+  const f=fixture({getOperatorState:()=> 'input_timeout',confirm:async request=>{
+    f.advance(request.timeoutMs);const error=new Error('synthetic-input-abort');error.name='AbortError';throw error;
+  }});
+  await assert.rejects(f.verify({origin,sha}),error=>{
+    assert.equal(error.browserDiagnostic.operator_state,'input_timeout');
+    assert.equal(error.browserDiagnostic.deadline_exhausted,false);return true;
+  });
+  assert.equal(f.state.prompts,1);assert.equal(f.state.gotos,1);
+});
+
+test('15-minute confirmation: final machine checks retain a short finite budget after long review',async()=>{
+  const options={confirm:async()=>{f.advance(14*60000);options.gotoError=()=>{f.advance(60001);return new Error('synthetic-post-confirm-network-failure');};return true;}};
+  const f=fixture(options);
+  await assert.rejects(f.verify({origin,sha}),error=>{
+    assert.equal(error.browserDiagnostic.after_confirmation,true);
+    assert.equal(error.browserDiagnostic.operator_state,'confirmed');assert.equal(error.browserDiagnostic.deadline_exhausted,true);return true;
+  });
+  assert.equal(f.state.prompts,1);assert.equal(f.state.gotos,2);
+});
+
+test('15-minute confirmation: challenge remains sticky across an eleven-minute human review',async()=>{
+  const f=fixture({challengeDuringConfirm:true,confirm:async()=>{f.advance(11*60000);return true;}});
+  await assert.rejects(f.verify({origin,sha}),error=>{
+    assert.equal(error.code,'BROWSER_CHALLENGE_REJECTED');assert.equal(error.browserDiagnostic.challenge_seen,true);return true;
+  });
+  assert.equal(f.state.prompts,1);assert.equal(f.state.gotos,1);
+});
+
+test('15-minute confirmation: the total machine-human-final ceiling never resets at completion',async()=>{
+  let preparationDelayed=false;const f=fixture({
+    onDiagnostic:d=>{if(d.stage==='page'&&!preparationDelayed){preparationDelayed=true;f.advance(59000);}
+      if(d.stage==='complete')f.advance(65000);},
+    confirm:async()=>{f.advance(15*60000);return true;},
+  });
+  await assert.rejects(f.verify({origin,sha}),error=>{
+    assert.equal(error.code,'BROWSER_CHECK_TIMEOUT');assert.equal(error.browserDiagnostic.stage,'complete');
+    assert.equal(error.browserDiagnostic.deadline_exhausted,true);assert.equal(error.browserDiagnostic.operator_state,'confirmed');return true;
+  });
+  assert.equal(f.state.prompts,1);assert.equal(f.state.gotos,2);
+});
 test('visible installed Edge requires explicit human confirmation and accepts HOME offline',async()=>{
   const f=fixture();const result=await f.verify({origin,sha});
   assert.equal(result.verified,true);assert.equal(result.home,'unreachable');assert.equal(result.operator_confirmed,true);
@@ -196,7 +256,7 @@ test('P2-4 helper bridge keeps ordinary input failures, rejections and confirmed
       confirm:()=>confirmVisibleRelease({release:sha,timeoutMs:100,input:{},output:{},observe:value=>{actual=value;states.push(value);},
         terminalFactory:()=>({close:()=>{},question:async()=>{
           if(kind==='input_failed'){const error=new Error('synthetic-input-secret');error.name='AbortError';throw error;}
-          return kind==='rejected'?'NO':'CONFIRM '+sha;}})})});
+          return kind==='rejected'?'NO':'CONFIRM';}})})});
     await assert.rejects(f.verify({origin,sha}),error=>{
       assert.equal(error.browserDiagnostic.operator_state,kind);assert.equal(error.browserDiagnostic.after_confirmation,kind==='confirmed');
       assert.equal(error.browserDiagnostic.deadline_exhausted,false);assert.doesNotMatch(JSON.stringify(error.browserDiagnostic),/synthetic-input-secret/);return true;});

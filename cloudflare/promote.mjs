@@ -4,15 +4,18 @@ import {stdin,stdout} from 'node:process';
 import {execFileSync} from 'node:child_process';
 import * as fs from 'node:fs/promises';
 import {constants,lstatSync,realpathSync} from 'node:fs';
-import {dirname,join,resolve,win32} from 'node:path';
+import {dirname,join,resolve,win32,isAbsolute,parse} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {homedir} from 'node:os';
 import {randomUUID} from 'node:crypto';
+import {performance} from 'node:perf_hooks';
+import {types as utilTypes} from 'node:util';
 import {loadCandidateFromRun,REPOSITORY} from './candidate.mjs';
-import {createBrowserReleaseVerifier,safeBrowserDiagnostic} from './browser-release.mjs';
+import {createBrowserReleaseVerifier,safeBrowserDiagnostic,OPERATOR_CONFIRMATION_TIMEOUT_MS} from './browser-release.mjs';
 import {publishFrontend,safeCause,safePublishReport} from './publish.mjs';
 
 const SHA=/^[a-f0-9]{40}$/,UUID=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const CONFIRMATION_KEYWORD='CONFIRM';
 const own=(v,k)=>{try{const d=Object.getOwnPropertyDescriptor(v||{},k);return d&&'value'in d?d.value:undefined;}catch{return undefined;}};
 const textMatches=(pattern,value)=>typeof value==='string'&&pattern.test(value);
 const ownItems=(value,limit)=>{const result=[],length=own(value,'length');
@@ -24,6 +27,41 @@ const receiptCodes=new Set(['LOCAL_RECEIPT_INIT_FAILED','LOCAL_RECEIPT_PATH_UNTR
   'LOCAL_RECEIPT_IO_FAILED','LOCAL_RECEIPT_BUDGET_EXCEEDED','LOCAL_RECEIPT_FORMAT_FAILED',
   'LOCAL_RECEIPT_CLOSE_FAILED','LOCAL_RECEIPT_SUMMARY_FAILED','LOCAL_RECEIPT_OBSERVER_FAILED','LOCAL_RECEIPT_OUTPUT_FAILED']);
 const operatorStates=new Set(['not_reached','prompted','confirmed','rejected','input_timeout','input_failed']);
+
+const confirmationStages=new Set(['interface-initializing','question-initialized','answer-returned','input-timeout','input-failed','unavailable']);
+const confirmationTypes=new Set(['string','undefined','null','boolean','number','bigint','symbol','object','function']);
+const confirmationLineLimit=4096,confirmationElapsedLimit=OPERATOR_CONFIRMATION_TIMEOUT_MS;
+const intrinsicPromiseThen=Promise.prototype.then;
+export function safeConfirmationDiagnostic(value){
+  if(value===null||typeof value!=='object'||utilTypes.isProxy(value)||Array.isArray(value))return undefined;
+  const stage=own(value,'stage');if(typeof stage!=='string'||!confirmationStages.has(stage))return undefined;
+  const clean={schema:1,stage},type=own(value,'input_type');
+  if(typeof type==='string'&&confirmationTypes.has(type))clean.input_type=type;
+  const length=own(value,'received_length');if(typeof length==='number'&&Number.isSafeInteger(length)&&length>=0&&length<=confirmationLineLimit)clean.received_length=length;
+  if(own(value,'expected_length')===CONFIRMATION_KEYWORD.length)clean.expected_length=CONFIRMATION_KEYWORD.length;
+  const elapsed=own(value,'elapsed_ms');if(typeof elapsed==='number'&&Number.isSafeInteger(elapsed)&&elapsed>=0&&elapsed<=confirmationElapsedLimit)clean.elapsed_ms=elapsed;
+  for(const key of ['empty','control','non_ascii','outer_whitespace','exact_match','length_capped','scan_complete']){
+    const flag=own(value,key);if(typeof flag==='boolean')clean[key]=flag;
+  }
+  return clean;
+}
+const confirmationElapsed=value=>typeof value==='number'&&Number.isFinite(value)?Math.floor(Math.max(0,Math.min(confirmationElapsedLimit,value))):undefined;
+const whitespaceCode=code=>code>=9&&code<=13||code===32||code===160||code===5760||code>=8192&&code<=8202||[8232,8233,8239,8287,12288,65279].includes(code);
+// Classify only primitive data; acceptance remains the helper's one comparison.
+// No input fragment, hash, string conversion or property of nonstrings is used.
+export function confirmationAnswerDiagnostic(answer,release,elapsedMs){
+  if(!textMatches(SHA,release))return undefined;
+  const value={stage:'answer-returned',input_type:answer===null?'null':typeof answer,expected_length:CONFIRMATION_KEYWORD.length,elapsed_ms:confirmationElapsed(elapsedMs)};
+  if(typeof answer==='string'){
+    const length=answer.length,scan=Math.min(length,confirmationLineLimit);let control=false,nonAscii=false;
+    for(let index=0;index<scan;index++){const code=answer.charCodeAt(index);if(code<=31||code>=127&&code<=159)control=true;if(code>127)nonAscii=true;}
+    value.received_length=scan;value.length_capped=length>confirmationLineLimit;value.scan_complete=length<=confirmationLineLimit;value.empty=length===0;
+    value.outer_whitespace=length>0&&(whitespaceCode(answer.charCodeAt(0))||whitespaceCode(answer.charCodeAt(length-1)));
+    if(value.scan_complete||control)value.control=control;if(value.scan_complete||nonAscii)value.non_ascii=nonAscii;
+  }
+  return safeConfirmationDiagnostic(value);
+}
+
 const outcomes=new WeakMap();
 export const promotionResultFor=error=>error&&typeof error==='object'?outcomes.get(error):undefined;
 function problem(code){const error=new Error(code);error.code=code;return error;}
@@ -39,6 +77,7 @@ function safeOutcome(value){
   if(own(value,'result'))clean.result=safePublishReport(own(value,'result'));
   if(own(value,'primary'))clean.primary=safeCause(own(value,'primary'));
   const release=own(value,'release');if(textMatches(SHA,release))clean.release=release;
+  const confirmation=safeConfirmationDiagnostic(own(value,'confirmation_diagnostic'));if(confirmation)clean.confirmation_diagnostic=confirmation;
   clean.evidence_errors=safeEvidenceCodes(own(value,'evidence_errors'));
   return clean;
 }
@@ -46,9 +85,10 @@ function safeEvidenceCodes(value){return [...new Set(ownItems(value,RECEIPT_LIMI
 function safeRecord(value){
   const phase=own(value,'phase');
   if(!['initialized','verified-github-candidate','rollback-snapshot','activation-attempt','native-active','native-restored',
-    'browser-diagnostic','primary-failure','operator','failure','publication-outcome'].includes(phase))throw problem('LOCAL_RECEIPT_FORMAT_FAILED');
+    'browser-diagnostic','primary-failure','operator','operator-diagnostic','failure','publication-outcome'].includes(phase))throw problem('LOCAL_RECEIPT_FORMAT_FAILED');
   const clean={phase};
   if(phase==='browser-diagnostic')clean.diagnostic=safeBrowserDiagnostic(own(value,'diagnostic'));
+  else if(phase==='operator-diagnostic')clean.diagnostic=safeConfirmationDiagnostic(own(value,'diagnostic'))||{schema:1,stage:'unavailable'};
   else if(phase==='operator'){const state=own(value,'operator_state');clean.operator_state=operatorStates.has(state)?state:'not_reached';}
   else if(phase==='failure'){
     clean.cause=safeCause(own(value,'cause'));if(own(value,'report'))clean.report=safePublishReport(own(value,'report'));
@@ -127,8 +167,25 @@ export async function verifyPrivateReceiptPath(path,{io=fs,platform=process.plat
   }else throw problem('LOCAL_RECEIPT_ACL_UNVERIFIABLE');
   return true;
 }
+function selectReceiptBase(env){
+  const key='CLASS_RELEASE_RECEIPT_BASE';let present,descriptor;
+  try{present=Reflect.has(env,key);descriptor=Object.getOwnPropertyDescriptor(env,key);}
+  catch{throw problem('LOCAL_RECEIPT_PATH_UNTRUSTED');}
+  // Preserve the original default only when the setting is genuinely absent.
+  // An inherited/accessor/undefined/invalid explicit setting never falls back.
+  if(!present)return resolve(env.LOCALAPPDATA||join(homedir(),'.local','share'));
+  const value=descriptor&&'value'in descriptor?descriptor.value:undefined;
+  if(typeof value!=='string'||!value.length||value.length>32767||/[\x00-\x1f\x7f]/.test(value))throw problem('LOCAL_RECEIPT_PATH_UNTRUSTED');
+  if(process.platform==='win32'&&(!/^[a-z]:[\\/]/i.test(value)||/[<>:"|?*]/.test(value.slice(2))||/[. ](?:[\\/]|$)/.test(value)))
+    throw problem('LOCAL_RECEIPT_PATH_UNTRUSTED');
+  const supplied=process.platform==='win32'?value.replaceAll('/','\\'):value;
+  if(!isAbsolute(supplied))throw problem('LOCAL_RECEIPT_PATH_UNTRUSTED');
+  const canonical=resolve(supplied);
+  if(canonical!==supplied||canonical===parse(canonical).root)throw problem('LOCAL_RECEIPT_PATH_UNTRUSTED');
+  return canonical;
+}
 export async function createLocalJournal({env=process.env,io=fs,platform=process.platform,acl=readWindowsAcl,uid=process.getuid?.()}={}){
-  const base=resolve(env.LOCALAPPDATA||join(homedir(),'.local','share'));
+  const base=selectReceiptBase(env);
   const options={io,platform,acl,uid};let directory=base,lock,handle,receipt,summary,lockPath;
   try{
     // Check existing ancestors before creating descendants: recursive mkdir can
@@ -207,14 +264,37 @@ export function requireCleanRelease(sha,{git=(...args)=>execFileSync('git',['-C'
       throw new Error('LOCAL_CHECKOUT_NOT_EXACT_CLEAN_RELEASE');
   } catch {throw problem('LOCAL_CHECKOUT_NOT_EXACT_CLEAN_RELEASE');}
 }
-export async function confirmVisibleRelease({release,timeoutMs,input,output,terminalFactory=createInterface,observe=()=>{}}){
-  const signal=AbortSignal.timeout(timeoutMs);let terminal,primary;
-  observe('prompted');
+export async function confirmVisibleRelease({release,timeoutMs,input,output,terminalFactory=createInterface,observe=()=>{},onDiagnostic=()=>{}}){
+  if(!textMatches(SHA,release))throw problem('LOCAL_RELEASE_SHA_REQUIRED');
+  const signal=AbortSignal.timeout(timeoutMs),started=performance.now(),expected=CONFIRMATION_KEYWORD;let terminal,primary;
+  const elapsed=()=>confirmationElapsed(performance.now()-started);
+  const emit=value=>{
+    const clean=safeConfirmationDiagnostic(value);if(!clean)return;
+    try{
+      const pending=onDiagnostic(clean);
+      // Never read an arbitrary thenable's properties or assimilate it. Only
+      // drain ordinary native promises from a trusted observation callback.
+      if(utilTypes.isPromise(pending)&&Object.getPrototypeOf(pending)===Promise.prototype&&!Object.getOwnPropertyDescriptor(pending,'constructor'))
+        intrinsicPromiseThen.call(pending,undefined,()=>{});
+    }catch{}
+  };
+  observe('prompted');emit({stage:'interface-initializing',elapsed_ms:elapsed()});
   try{
     terminal=terminalFactory({input,output});
-    const answer=await terminal.question('Confirm the visible site is correct, not a challenge/error page.\nType CONFIRM '+release+': ',{signal});
-    const accepted=answer==='CONFIRM '+release;observe(accepted?'confirmed':'rejected');return accepted;
-  }catch(error){primary=error;observe(signal.aborted?'input_timeout':'input_failed');throw error;}
+    const waiting=terminal.question('Confirm the visible site is correct, not a challenge/error page.\n'+
+      'Target release SHA (display only):\n'+release+'\n'+
+      'Human confirmation wait: '+(timeoutMs/60000)+' minutes for this one question.\n'+
+      'At THIS prompt, type CONFIRM only and press Enter ONCE:\n'+expected+'\n'+
+      'Do not append the SHA or spaces. PS> means the controller is already finished.\nConfirmation keyword: ',{signal});
+    // This marks the synchronous question() call returning, not physical
+    // rendering, a pending answer or proof that a person saw the prompt.
+    emit({stage:'question-initialized',elapsed_ms:elapsed()});
+    const answer=await waiting;
+    const accepted=typeof answer==='string'&&answer===expected;
+    let diagnostic;try{diagnostic=confirmationAnswerDiagnostic(answer,release,elapsed());}catch{}
+    emit({...diagnostic,stage:'answer-returned',elapsed_ms:elapsed(),exact_match:accepted});
+    observe(accepted?'confirmed':'rejected');return accepted;
+  }catch(error){primary=error;emit({stage:signal.aborted?'input-timeout':'input-failed',elapsed_ms:elapsed()});observe(signal.aborted?'input_timeout':'input_failed');throw error;}
   finally{try{terminal?.close();}catch(error){if(!primary)throw error;}}
 }
 
@@ -224,7 +304,7 @@ export async function promoteLocal({env=process.env,input=stdin,output=stdout,
   load=loadCandidateFromRun,checkCheckout=requireCleanRelease,loadChromium,
   journalFactory=createLocalJournal,publisher=publishFrontend,terminalFactory=createInterface}={}) {
   if(env.CI==='true'||env.GITHUB_ACTIONS==='true'||!input.isTTY||!output.isTTY)throw problem('LOCAL_INTERACTIVE_BROWSER_REQUIRED');
-  const errors=[];let boundary=false,active=null,result,primary,hasPrimary=false,release,operatorState='not_reached';
+  const errors=[];let boundary=false,active=null,result,primary,hasPrimary=false,release,operatorState='not_reached',confirmationDiagnostic;
   const journal=await journalFactory({env});
   const observe=value=>{try{journal.observe(value);}catch(error){addCode(errors,error,'LOCAL_RECEIPT_OBSERVER_FAILED');}};
   const say=text=>{try{output.write(text);}catch(error){if(!boundary)throw problem('LOCAL_RECEIPT_OUTPUT_FAILED');
@@ -253,8 +333,17 @@ export async function promoteLocal({env=process.env,input=stdin,output=stdout,
       confirm:async({release:requested,timeoutMs})=>{
         if(!active||active.release!==requested||active.version_id!==selected.candidate.version_id)return false;
         say('Confirming native deployment '+active.deployment_id+'; prepared artifact '+selected.provenance.artifact_digest+'\n');
-        return confirmVisibleRelease({release:requested,timeoutMs,input,output,terminalFactory,
-          observe:state=>{operatorState=state;observe({phase:'operator',operator_state:state});}});
+        try{
+          return await confirmVisibleRelease({release:requested,timeoutMs,input,output,terminalFactory,
+            observe:state=>{operatorState=state;observe({phase:'operator',operator_state:state});},
+            onDiagnostic:value=>{const clean=safeConfirmationDiagnostic(value);if(!clean)return;
+              confirmationDiagnostic=clean;observe({phase:'operator-diagnostic',diagnostic:clean});}});
+        }finally{
+          // Print only a fresh primitive projection after the original close attempt;
+          // diagnostic output must not corrupt a pending prompt or the primary.
+          const clean=safeConfirmationDiagnostic(confirmationDiagnostic);
+          if(clean)try{say('Confirmation diagnostic: '+JSON.stringify(clean)+'\n');}catch(error){addCode(errors,error,'LOCAL_RECEIPT_OUTPUT_FAILED');}
+        }
       }});
     // Always the real browser verifier in production; no HTTP fallback.
     result=await publisher({operation:'promote',candidate:selected.candidate,releaseCheck,
@@ -269,7 +358,7 @@ export async function promoteLocal({env=process.env,input=stdin,output=stdout,
     catch(receiptError){addCode(errors,receiptError);}
   }
   const outcome=safeOutcome({publication_status:result?.status==='verified'?'verified':boundary?'failed':result?.status==='skipped'?'skipped':'not-attempted',
-    result:result||own(primary,'report'),primary:hasPrimary?safeCause(primary):undefined,release,operator_state:operatorState,evidence_errors:errors});
+    result:result||own(primary,'report'),primary:hasPrimary?safeCause(primary):undefined,release,operator_state:operatorState,evidence_errors:errors,confirmation_diagnostic:confirmationDiagnostic});
   let saved;
   try{saved=await journal.finalize(outcome);}
   catch(error){addCode(errors,error,'LOCAL_RECEIPT_SUMMARY_FAILED');saved={complete:false,receipt_status:'incomplete',summary_persisted:false};}
