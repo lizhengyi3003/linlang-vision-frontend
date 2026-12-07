@@ -30,6 +30,7 @@ const detailStale = ref(true)
 const updatedAt = ref(0)
 let listRequest: Promise<void> | undefined
 let listGeneration = 0
+let listReadGeneration = 0
 let listController: AbortController | undefined
 let detailRequest: { id: string; promise: Promise<void> } | undefined
 let detailGeneration = 0
@@ -40,6 +41,7 @@ const filters = reactive(emptySubjectFilters())
 const listQuery = ref('')
 const filterFields = [{ kind: 'person_type', key: 'person_type_id' }, { kind: 'department', key: 'department_id' }, { kind: 'position', key: 'position_id' }] as const
 const error = ref('')
+const writeConfirmation = ref('')
 const busy = ref(false)
 const mode = ref<'create' | 'edit' | null>(null)
 const form = ref(newSubjectDraft())
@@ -62,19 +64,22 @@ const states: Record<string, string> = { queued: '排队中', running: '处理�
 let timer: number
 const filtered = computed(() => rows.value)
 
+function invalidateListRead() {
+  listReadGeneration += 1; listController?.abort(); listController = undefined; listRequest = undefined; listStale.value = true
+}
 function readAll(): Promise<void> {
   if (listRequest) return listRequest
-  const generation = listGeneration
+  const generation = listGeneration, readGeneration = listReadGeneration
   listController = new AbortController()
   const signal = listController.signal
   listRequest = (async () => {
     try {
       const value = await api<RecordItem[]>('/api/subjects' + (listQuery.value ? '?' + listQuery.value : ''), { signal })
-      if (scope.signal.aborted || signal.aborted || generation !== listGeneration) return
+      if (scope.signal.aborted || signal.aborted || generation !== listGeneration || readGeneration !== listReadGeneration) return
       if (!Array.isArray(value)) throw new Error('档案列表响应格式无效')
       rows.value = value; listLoaded.value = true; listStale.value = false
-    } catch (error) { if (generation === listGeneration) listStale.value = true; throw error }
-    finally { if (generation === listGeneration) listRequest = undefined }
+    } catch (error) { if (generation === listGeneration && readGeneration === listReadGeneration) listStale.value = true; throw error }
+    finally { if (generation === listGeneration && readGeneration === listReadGeneration) listRequest = undefined }
   })()
   return listRequest
 }
@@ -100,15 +105,15 @@ function open(id: string): Promise<void> {
 }
 async function load() {
   if (!businessReady.value || !connection.visible || connection.revalidating) return
-  const generation = listGeneration
+  const generation = listGeneration, readGeneration = listReadGeneration
   try {
     await readAll()
-    if (generation !== listGeneration || scope.signal.aborted) return
+    if (generation !== listGeneration || readGeneration !== listReadGeneration || scope.signal.aborted) return
     if (selected.value && rows.value.some(row => row.id === selected.value)) await open(selected.value)
     else if (rows.value[0]) await open(rows.value[0].id)
     else { selected.value = ''; detail.value = null }
-    if (generation === listGeneration) error.value = ''
-  } catch (err) { if (!scope.signal.aborted && generation === listGeneration) error.value = errorText(err) }
+    if (generation === listGeneration && readGeneration === listReadGeneration) error.value = ''
+  } catch (err) { if (!scope.signal.aborted && generation === listGeneration && readGeneration === listReadGeneration) error.value = errorText(err) }
 }
 
 function edit(item?: RecordItem) {
@@ -122,7 +127,7 @@ function applyFilters() {
   if (!ensureAvailable()) return
   try {
     const query = subjectQuery(filters)
-    listGeneration += 1; listController?.abort(); listRequest = undefined
+    listGeneration += 1; invalidateListRead()
     detailGeneration += 1; detailRequest = undefined
     listStale.value = true; detailStale.value = true; listQuery.value = query
     void load()
@@ -141,6 +146,7 @@ async function action(operation: () => Promise<void>) {
   confirmedWrites = 0
   busy.value = true
   error.value = ''
+  writeConfirmation.value = ''
   try { await operation() } catch (err) { if (!scope.signal.aborted) error.value = (confirmedWrites ? '已有操作或批次确认成功，请先核对结果，勿重复提交。' : '') + errorText(err) }
   finally { busy.value = false }
 }
@@ -149,14 +155,17 @@ function save() {
   if (!props.editable || !mode.value) return
   const savedMode = mode.value, savedForm = form.value, target = editTarget.value
   const viewGeneration = listGeneration, viewSelection = selected.value
-  const ownsView = () => viewGeneration === listGeneration && viewSelection === selected.value && (savedMode === 'create' || viewSelection === target)
+  const ownsView = () => viewGeneration === listGeneration && viewSelection === selected.value && form.value === savedForm && (savedMode === 'create' || viewSelection === target)
   void action(async () => {
     const base = '/api/subjects'
     const payload = subjectPayload(savedForm, savedMode === 'edit', dictionaries.ready.value)
     const item = savedMode === 'create' ? await api<RecordItem>(base, json('POST', payload))
       : await api<RecordItem>(base + '/' + encodeURIComponent(target), json('PUT', payload))
+    writeConfirmation.value = `档案“${item.label}”（${item.code}）已${savedMode === 'create' ? '创建' : '保存'}，请勿重复提交。`
+    invalidateListRead()
+    detailGeneration += 1; detailRequest = undefined; detailStale.value = true
     if (form.value === savedForm && mode.value === savedMode && editTarget.value === target) mode.value = null
-    if (!ownsView()) { listStale.value = true; return }
+    if (!ownsView()) { await load(); return }
     await readAll()
     if (!ownsView()) return
     if (rows.value.some(row => row.id === item.id)) await open(item.id)
@@ -237,11 +246,11 @@ onMounted(() => {
     }
   }, 10000)
 })
-watch(businessReady, ready => { if (!ready) { listGeneration += 1; listController?.abort(); listRequest = undefined; listStale.value = true; detailStale.value = true; mode.value = null; dictionaryOpen.value = false } })
+watch(businessReady, ready => { if (!ready) { listGeneration += 1; invalidateListRead(); detailStale.value = true; mode.value = null; dictionaryOpen.value = false } })
 watch(() => props.editable, value => { if (!value) mode.value = null })
 watch(() => props.canManageDictionaries, value => { if (!value) dictionaryOpen.value = false })
 watch(() => connection.refreshVersion, () => { if (businessReady.value && connection.visible) void load() })
-onBeforeUnmount(() => { scope.cancel(); listGeneration += 1; listController?.abort(); detailGeneration += 1; window.clearInterval(timer) })
+onBeforeUnmount(() => { scope.cancel(); listGeneration += 1; invalidateListRead(); detailGeneration += 1; window.clearInterval(timer) })
 </script>
 
 <template>
@@ -266,6 +275,7 @@ onBeforeUnmount(() => { scope.cancel(); listGeneration += 1; listController?.abo
   <p v-if="dictionaries.error.value" class="feedback error" role="alert">{{ dictionaries.error.value }}；原分类已保留，人员表单保存暂停。<button class="text-button" type="button" :disabled="dictionaries.loading.value || !businessReady" @click="dictionaries.load(true)">重新加载字典</button></p>
   <p v-if="listStale || detailStale" class="stale-note" role="status">{{ listLoaded ? "档案数据待刷新；保留上次结果" : "档案数据尚未加载" }}<span v-if="updatedAt"> · {{ formatTime(updatedAt) }}</span></p>
   <p v-if="error && !mode" class="feedback error" role="alert">{{ error }}</p>
+  <p v-if="writeConfirmation && !mode" class="feedback" role="status">{{ writeConfirmation }} <button class="text-button" type="button" @click="writeConfirmation = ''">关闭确认提示</button></p>
   <div class="record-layout">
     <section class="card record-list">
       <div v-if="listLoaded && !listStale && !filtered.length" class="empty"><ContactRound :size="28" /><span>{{ listQuery ? '暂无匹配档案' : '暂无识别档案' }}</span></div>
@@ -356,6 +366,7 @@ onBeforeUnmount(() => { scope.cancel(); listGeneration += 1; listController?.abo
         <SubjectFields v-model="form" :creating="mode === 'create'" :dictionaries="dictionaries.data.value" :dictionaries-ready="dictionaries.ready.value" :dictionary-error="dictionaries.error.value" :loading="dictionaries.loading.value" :disabled="busy" @retry="dictionaries.load(true)" />
         <p v-if="mode === 'edit' && form.mode !== detail?.mode" class="dim">保存后会用已有图片重新构建所选模式的模板。</p>
         <p v-if="error" class="feedback error" role="alert">{{ error }}</p>
+        <p v-if="writeConfirmation" class="feedback" role="status">{{ writeConfirmation }} <button class="text-button" type="button" @click="writeConfirmation = ''">关闭确认提示</button></p>
         <button class="button primary" :disabled="busy || (form.mode === 'face' && !dictionaries.ready.value)">保存档案</button>
       </div>
     </form>

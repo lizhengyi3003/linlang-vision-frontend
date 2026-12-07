@@ -1117,3 +1117,98 @@ test('real Records template shows unclassified legacy data, classification filte
     const managed = await renderToString(Vue.createSSRApp(Records, {editable: true, canManageDictionaries: true})); assert.match(managed, /维护分类字典<\/button>/);
   } finally {env.restore();}
 });
+
+test('review P2 initial slow list cannot hide a confirmed new record or supply its post-write snapshot', async () => {
+  const dictionaries = classificationDictionaries(), a = classificationRecord('subject-a'), c = classificationRecord('subject-c'), old = deferred(); let mounted, reads = 0;
+  const env = environment((path, init) => {
+    if (path === '/api/subjects' && init.method === 'POST') return json(c, 201);
+    if (path === '/api/subjects') return ++reads === 1 ? old.promise : json([a, c]);
+    return classificationResponse(path, init, dictionaries, [a, c]);
+  });
+  try {
+    const loaded = await modules(); authorize(loaded.api); mounted = mount(await loaded.component('Records.vue'), {editable: true}); await flush();
+    mounted.state.edit(); mounted.state.form.label = c.label; mounted.state.save(); await flush();
+    assert.equal(reads, 2, 'POST confirmation must invalidate the write-before list and issue a new GET');
+    old.resolve(json([a])); await flush();
+    assert.deepEqual(mounted.state.rows.map(row => row.id), [a.id, c.id]); assert.equal(mounted.state.selected, c.id); assert.equal(mounted.state.detail.id, c.id);
+    assert.match(mounted.state.writeConfirmation, /已创建/); assert.ok(mounted.state.writeConfirmation.includes(c.code)); assert.equal(businessWrites(env).length, 1);
+  } finally {mounted?.unmount(); env.restore();}
+});
+
+test('review P2 slow refresh list cannot supersede the fresh list after a fast create', async () => {
+  const dictionaries = classificationDictionaries(), a = classificationRecord('subject-a'), c = classificationRecord('subject-c'), old = deferred(); let mounted, reads = 0;
+  const env = environment((path, init) => {
+    if (path === '/api/subjects' && init.method === 'POST') return json(c, 201);
+    if (path === '/api/subjects') return ++reads === 2 ? old.promise : json(reads > 2 ? [a, c] : [a]);
+    return classificationResponse(path, init, dictionaries, [a, c]);
+  });
+  try {
+    const loaded = await modules(); authorize(loaded.api); mounted = mount(await loaded.component('Records.vue'), {editable: true}); await flush();
+    const refreshing = mounted.state.load(); await flush(); assert.equal(reads, 2);
+    mounted.state.edit(); mounted.state.form.label = c.label; mounted.state.save(); await flush(); assert.equal(reads, 3);
+    old.resolve(json([a])); await refreshing; await flush();
+    assert.equal(mounted.state.selected, c.id); assert.ok(mounted.state.rows.some(row => row.id === c.id)); assert.ok(mounted.state.writeConfirmation.includes(c.code));
+  } finally {mounted?.unmount(); env.restore();}
+});
+
+test('review P2 lost view ownership retains a specific write acknowledgement without taking the new filter or draft', async () => {
+  const dictionaries = classificationDictionaries(), records = [classificationRecord('subject-a'), classificationRecord('subject-b')], pending = deferred(); let mounted;
+  const env = environment((path, init) => {
+    if (init.method === 'PUT') return pending.promise;
+    if (path.startsWith('/api/subjects?')) return json([records[1]]);
+    return classificationResponse(path, init, dictionaries, records);
+  });
+  try {
+    const loaded = await modules(); authorize(loaded.api); mounted = mount(await loaded.component('Records.vue'), {editable: true}); await flush();
+    mounted.state.edit(mounted.state.detail); mounted.state.form.label = '甲确认已更新'; mounted.state.save(); await flush();
+    mounted.state.mode = null; mounted.state.filters.q = 'subject-b'; mounted.state.applyFilters(); await flush(); mounted.state.edit(mounted.state.detail); mounted.state.form.label = '保留乙新草稿';
+    pending.resolve(json({...records[0], label: '甲确认已更新'})); await flush();
+    assert.equal(mounted.state.selected, records[1].id); assert.equal(mounted.state.detail.id, records[1].id); assert.equal(mounted.state.mode, 'edit'); assert.equal(mounted.state.form.label, '保留乙新草稿');
+    assert.match(mounted.state.writeConfirmation, /已保存/); assert.ok(mounted.state.writeConfirmation.includes(records[0].code)); assert.equal(businessWrites(env).length, 1);
+  } finally {mounted?.unmount(); env.restore();}
+});
+
+test('review P2 confirmed create stays acknowledged when its fresh list read fails', async () => {
+  const dictionaries = classificationDictionaries(), a = classificationRecord('subject-a'), c = classificationRecord('subject-c'); let mounted, reads = 0;
+  const env = environment((path, init) => {
+    if (path === '/api/subjects' && init.method === 'POST') return json(c, 201);
+    if (path === '/api/subjects' && ++reads > 1) return json({detail: '合成写后列表故障'}, 503);
+    return classificationResponse(path, init, dictionaries, [a]);
+  });
+  try {
+    const loaded = await modules(); authorize(loaded.api); mounted = mount(await loaded.component('Records.vue'), {editable: true}); await flush();
+    mounted.state.edit(); mounted.state.form.label = c.label; mounted.state.save(); await flush();
+    assert.equal(mounted.state.listStale, true); assert.ok(mounted.state.writeConfirmation.includes(c.code)); assert.match(mounted.state.error, /确认成功.*合成写后列表故障/);
+    const count = businessWrites(env).length; await env.clock.advance(20000); assert.equal(businessWrites(env).length, count);
+  } finally {mounted?.unmount(); env.restore();}
+});
+
+test('review P2 newly selected tag remains cancellable after dictionary disable but cannot be newly re-added', async () => {
+  const env = environment(() => json({})); let mounted;
+  try {
+    const loaded = await modules(), Component = await loaded.component('SubjectFields.vue', true), draft = Vue.ref(loaded.personnel.newSubjectDraft()), dictionaries = Vue.ref(classificationDictionaries());
+    mounted = mount({setup() {return () => Vue.h(Component, {modelValue: draft.value, creating: true, dictionaries: dictionaries.value, dictionariesReady: true, 'onUpdate:modelValue': value => {draft.value = value;}});}});
+    const tagInputs = () => allNodes(allNodes(mounted.tree).find(node => node.type === 'fieldset')).filter(node => node.type === 'checkbox');
+    tagInputs()[0].onChange({target: {checked: true}}); await flush();
+    dictionaries.value = {...dictionaries.value, tag: dictionaries.value.tag.map(term => term.id === 'tag-a' ? {...term, enabled: false, selectable: false} : term)}; await flush();
+    const selected = tagInputs().find(node => node.checked); assert.ok(selected); assert.equal(!!selected.disabled, false, 'checked draft-only disabled tag must be removable'); assert.deepEqual(draft.value.personnel.tag_ids, ['tag-a']);
+    selected.onChange({target: {checked: false}}); await flush(); assert.deepEqual(draft.value.personnel.tag_ids, []); assert.equal(!!tagInputs()[0].disabled, true);
+    tagInputs()[0].onChange({target: {checked: true}}); await flush(); assert.deepEqual(draft.value.personnel.tag_ids, [], 'cannot re-add a newly disabled tag');
+    draft.value = loaded.personnel.newSubjectDraft(classificationRecord('saved', classificationProfile({tag_ids: ['tag-old']}))); await flush();
+    assert.deepEqual(draft.value.personnel.tag_ids, ['tag-old']); const oldTag = tagInputs().find(node => node.checked); assert.ok(oldTag); assert.equal(!!oldTag.disabled, false, 'saved disabled reference remains compatible');
+  } finally {mounted?.unmount(); env.restore();}
+});
+
+test('review P2 newly selected deleted tag stays visible until explicit cancellation and never silently disappears from the draft', async () => {
+  const env = environment(() => json({})); let mounted;
+  try {
+    const loaded = await modules(), Component = await loaded.component('SubjectFields.vue', true), draft = Vue.ref(loaded.personnel.newSubjectDraft()), dictionaries = Vue.ref(classificationDictionaries());
+    mounted = mount({setup() {return () => Vue.h(Component, {modelValue: draft.value, creating: true, dictionaries: dictionaries.value, dictionariesReady: true, 'onUpdate:modelValue': value => {draft.value = value;}});}});
+    const tagInputs = () => allNodes(allNodes(mounted.tree).find(node => node.type === 'fieldset')).filter(node => node.type === 'checkbox');
+    tagInputs()[0].onChange({target: {checked: true}}); await flush(); dictionaries.value = {...dictionaries.value, tag: dictionaries.value.tag.filter(term => term.id !== 'tag-a')}; await flush();
+    assert.deepEqual(draft.value.personnel.tag_ids, ['tag-a']); const orphan = tagInputs().find(node => node.checked); assert.ok(orphan, 'missing draft tag must remain visible'); assert.equal(!!orphan.disabled, false);
+    const text = allNodes(mounted.tree).map(node => node.text ?? '').join(''); assert.match(text, /草稿|不可用/); assert.match(text, /tag-a/);
+    orphan.onChange({target: {checked: false}}); await flush(); assert.deepEqual(draft.value.personnel.tag_ids, []); assert.ok(tagInputs().every(node => !node.checked));
+    orphan.onChange({target: {checked: true}}); await flush(); assert.deepEqual(draft.value.personnel.tag_ids, []);
+  } finally {mounted?.unmount(); env.restore();}
+});

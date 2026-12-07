@@ -17,16 +17,24 @@ function updatePersonnel<K extends keyof PersonnelInput>(key: K, value: Personne
 function originalIds(kind: PersonnelKind): string[] {
   return kind === 'tag' ? props.modelValue.originalPersonnel.tag_ids : [props.modelValue.originalPersonnel[idKeys[kind]] ?? '']
 }
+function currentIds(kind: PersonnelKind): string[] {
+  return kind === 'tag' ? props.modelValue.personnel.tag_ids : [props.modelValue.personnel[idKeys[kind]] ?? '']
+}
+const unavailableDraftTags = computed(() => currentIds('tag').filter(id => !originalIds('tag').includes(id) && !props.dictionaries?.tag.some(term => term.id === id && term.selectable)))
 function terms(kind: PersonnelKind): PersonnelTerm[] {
   const values = [...(props.dictionaries?.[kind] ?? [])]
-  for (const id of originalIds(kind).filter(Boolean)) if (!values.some(term => term.id === id)) {
-    values.push({ id, kind, name: '原引用（字典中未找到，请刷新）', parent_id: null, enabled: false, selectable: false })
+  for (const id of new Set([...originalIds(kind), ...currentIds(kind)].filter(Boolean))) if (!values.some(term => term.id === id)) {
+    values.push({ id, kind, name: originalIds(kind).includes(id) ? '原引用（字典中未找到，请刷新）' : `草稿已选项（${id}，字典中未找到，可取消）`, parent_id: null, enabled: false, selectable: false })
   }
   return values
 }
 function tagChanged(id: string, event: Event) {
+  if (classificationDisabled.value) return
   const selected = new Set(props.modelValue.personnel.tag_ids)
-  if ((event.target as HTMLInputElement).checked) selected.add(id); else selected.delete(id)
+  if ((event.target as HTMLInputElement).checked) {
+    if (!selected.has(id) && (selected.size >= 20 || (!originalIds('tag').includes(id) && !props.dictionaries?.tag.some(term => term.id === id && term.selectable)))) return
+    selected.add(id)
+  } else selected.delete(id)
   updatePersonnel('tag_ids', [...selected])
 }
 </script>
@@ -62,9 +70,10 @@ function tagChanged(id: string, event: Event) {
       <fieldset class="tags" :disabled="classificationDisabled"><legend>标签（最多 20 项）</legend>
         <span v-if="!terms('tag').length" class="dim">暂无标签，可由具备分类维护权限的账号在档案页添加。</span>
         <label v-for="term in terms('tag')" :key="term.id" class="check"><input type="checkbox" :checked="modelValue.personnel.tag_ids.includes(term.id)"
-          :disabled="(!term.selectable && !originalIds('tag').includes(term.id)) || (modelValue.personnel.tag_ids.length >= 20 && !modelValue.personnel.tag_ids.includes(term.id))"
+          :disabled="(!term.selectable && !originalIds('tag').includes(term.id) && !modelValue.personnel.tag_ids.includes(term.id)) || (modelValue.personnel.tag_ids.length >= 20 && !modelValue.personnel.tag_ids.includes(term.id))"
           @change="tagChanged(term.id, $event)" />{{ termLabel(term, dictionaries?.tag ?? []) }}</label>
       </fieldset>
+      <p v-if="dictionariesReady && unavailableDraftTags.length" class="feedback error" role="alert">草稿中有已停用或已删除的标签，请明确取消不可用项后再保存；系统不会自动移除。</p>
       <p class="dim">人员类型、部门和岗位是独立分类；主管、项目经理等岗位不会授予账号权限。原停用引用可保留，不能新分配。</p>
     </template>
     <p v-else class="dim">物体档案不使用人员分类、岗位或工号。</p>
