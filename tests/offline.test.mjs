@@ -78,11 +78,12 @@ function environment(handler) {
     restore() {Date.now = now; for (const [key, descriptor] of saved) descriptor ? Object.defineProperty(globalThis, key, descriptor) : delete globalThis[key];},
   };
 }
-function moduleURL(source, apiURL, cameraURL) {
+function moduleURL(source, apiURL, cameraURL, personnelURL) {
   let code = ts.transpileModule(source, {compilerOptions: {target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext}}).outputText;
   code = code.replace(/from\s*['"]vue['"]/g, 'from ' + JSON.stringify(vueURL));
   if (apiURL) code = code.replace(/from\s*['"]\.\/api['"]/g, 'from ' + JSON.stringify(apiURL));
   if (cameraURL) code = code.replace(/from\s*['"]\.\/camera['"]/g, 'from ' + JSON.stringify(cameraURL));
+  if (personnelURL) code = code.replace(/from\s*['"]\.\/personnel['"]/g, 'from ' + JSON.stringify(personnelURL));
   code = code.replace(/import\s+(\w+)\s+from\s*['"]\.\/\w+\.vue['"];?/g, 'const $1 = { render: () => null };');
   code = code.replace(/import\s*\{([^}]+)\}\s*from\s*['"]lucide-vue-next['"];?/g,
     (_all, names) => 'const ' + names.split(',').map(x => x.trim()).filter(Boolean).map(x => x.split(/\s+as\s+/).at(-1) + ' = {render: () => null}').join(', ') + ';');
@@ -92,12 +93,14 @@ async function modules() {
   const apiURL = moduleURL(readFileSync(resolve(root, 'src/api.ts'), 'utf8'));
   const api = await import(apiURL);
   const cameraURL = moduleURL(readFileSync(resolve(root, 'src/camera.ts'), 'utf8'), apiURL);
-  return {api, cameraURL, async component(name, template = false, serverSetup = '') {
+  const personnelURL = moduleURL(readFileSync(resolve(root, 'src/personnel.ts'), 'utf8'), apiURL);
+  const personnel = await import(personnelURL);
+  return {api, cameraURL, personnel, async component(name, template = false, serverSetup = '') {
     const original = readFileSync(resolve(root, 'src', name), 'utf8');
     const source = serverSetup ? original.replace('</script>', serverSetup + '\n</script>') : original;
     const {descriptor} = parse(source, {filename: name});
     const compiled = compileScript(descriptor, {id: 'test-' + ++serial, inlineTemplate: template});
-    const component = (await import(moduleURL(compiled.content, apiURL, cameraURL))).default;
+    const component = (await import(moduleURL(compiled.content, apiURL, cameraURL, personnelURL))).default;
     if (!template) component.render = () => null;
     return component;
   }};
@@ -771,5 +774,346 @@ test('real account template shows IDs, dynamic role filters and self-disable hel
     assert.match(html, /仍可在这里修改自己的密码/); assert.doesNotMatch(html, /创建时间/);
     const checkbox = html.match(/<input\b[^>]*type="checkbox"[^>]*>/)[0]; assert.match(checkbox, /disabled/); assert.match(checkbox, /aria-describedby="current-account-help"/);
     const password = html.match(/<input\b[^>]*type="password"[^>]*>/)[0]; assert.doesNotMatch(password, /disabled/);
+  } finally {env.restore();}
+});
+
+function classificationDictionaries() {
+  const term = (kind, id, name, overrides = {}) => ({id, kind, name, parent_id: null, enabled: true, selectable: true, ...overrides});
+  return {
+    person_type: [term('person_type', 'type-internal', '编内'), term('person_type', 'type-visitor', '临时来访')],
+    department: [term('department', 'department-root', '工程部'), term('department', 'department-team', '平台组', {parent_id: 'department-root'}), term('department', 'department-old', '旧部门', {enabled: false, selectable: false}), term('department', 'department-child-old', '旧部门子组', {parent_id: 'department-old', selectable: false})],
+    position: [term('position', 'position-manager', '项目经理'), term('position', 'position-old', '旧岗位', {enabled: false, selectable: false})],
+    tag: [term('tag', 'tag-a', '项目甲'), term('tag', 'tag-b', '主管'), term('tag', 'tag-old', '旧标签', {enabled: false, selectable: false})],
+  };
+}
+function classificationProfile(overrides = {}, dictionaries = classificationDictionaries()) {
+  const item = {external_code: null, person_type_id: null, department_id: null, position_id: null, tag_ids: [], ...overrides};
+  for (const kind of ['person_type', 'department', 'position']) item[kind] = dictionaries[kind].find(term => term.id === item[kind + '_id']) ?? null;
+  item.tags = item.tag_ids.map(id => dictionaries.tag.find(term => term.id === id)).filter(Boolean); return item;
+}
+function classificationRecord(id = 'subject-a', profile = classificationProfile()) {
+  return {id, code: 'P-' + id, label: '合成人员 ' + id, mode: 'face', notes: '', enabled: true, personnel: profile, active_revision: null, updated_at: 1000};
+}
+function classificationResponse(path, init, dictionaries, records) {
+  const url = new URL(path, 'https://fixture.invalid');
+  if (url.pathname === '/_service/status') return json(ready());
+  if (url.pathname === '/api/personnel/dictionaries') return json(dictionaries);
+  if (url.pathname === '/api/subjects' && (!init.method || init.method === 'GET')) return json(records);
+  const item = records.find(row => url.pathname === '/api/subjects/' + row.id);
+  if (item) return json({...item, photos: [], jobs: [], photo_limit: 500, batch_limit: 5});
+  return json({});
+}
+const businessWrites = env => env.calls.filter(call => !['GET', 'HEAD'].includes(call.init.method ?? 'GET'));
+const allNodes = node => [node, ...(node.children ?? []).flatMap(allNodes)];
+
+test('personnel form defaults to server-generated code and preserves stable IDs independently of duplicate reference numbers', async () => {
+  const env = environment(() => json({}));
+  try {
+    const {personnel} = await modules(); const fresh = personnel.newSubjectDraft(); fresh.label = '  合成姓名  ';
+    const payload = personnel.subjectPayload(fresh, false, true);
+    assert.equal(payload.label, '合成姓名'); assert.equal(Object.hasOwn(payload, 'code'), false); assert.deepEqual(payload.personnel, personnel.emptyPersonnel());
+    fresh.code = 'LEGACY_1'; assert.equal(personnel.subjectPayload(fresh, false, true).code, 'LEGACY_1');
+    fresh.code = 'bad code'; assert.throws(() => personnel.subjectPayload(fresh, false, true), /自定义编号/);
+    const original = classificationRecord('internal-id', classificationProfile({external_code: 'DUPLICATE', position_id: 'position-old', tag_ids: ['tag-old']}));
+    const form = personnel.newSubjectDraft(original); form.label = '更新显示名'; form.personnel.external_code = ' DUPLICATE ';
+    const update = personnel.subjectPayload(form, true, true);
+    assert.equal(Object.hasOwn(update, 'id'), false); assert.equal(Object.hasOwn(update, 'code'), false); assert.equal(Object.hasOwn(update, 'originalPersonnel'), false);
+    assert.equal(update.personnel.external_code, 'DUPLICATE'); assert.equal(update.personnel.position_id, 'position-old'); assert.deepEqual(update.personnel.tag_ids, ['tag-old']);
+    form.personnel.tag_ids.push('tag-a'); assert.deepEqual(original.personnel.tag_ids, ['tag-old']); assert.deepEqual(form.originalPersonnel.tag_ids, ['tag-old']);
+  } finally {env.restore();}
+});
+
+test('personnel payload blocks dictionary failure and silent face-to-object data loss; clearing is explicit', async () => {
+  const env = environment(() => json({}));
+  try {
+    const {personnel} = await modules(); const form = personnel.newSubjectDraft(classificationRecord('stable', classificationProfile({department_id: 'department-old', external_code: 'REF'})));
+    assert.throws(() => personnel.subjectPayload(form, true, false), /保护原分类/); form.clearPersonnel = true;
+    assert.throws(() => personnel.subjectPayload(form, true, false), /保护原分类/, 'even a clear checkbox cannot bypass unconfirmed dictionary state');
+    assert.equal(personnel.subjectPayload(form, true, true).personnel, null);
+    form.clearPersonnel = false; form.mode = 'object'; assert.throws(() => personnel.subjectPayload(form, true, true), /明确确认/);
+    form.clearPersonnel = true; assert.equal(personnel.subjectPayload(form, true, true).personnel, null);
+    const object = personnel.newSubjectDraft(undefined, 'object'); object.label = '合成物体'; assert.equal(personnel.subjectPayload(object, false, false).personnel, null);
+    assert.throws(() => personnel.newSubjectDraft({...classificationRecord(), personnel: {tag_ids: 'malformed'}}), /响应格式无效/);
+  } finally {env.restore();}
+});
+
+test('personnel input bounds reject oversized names, notes, reference numbers and tag sets before any write', async () => {
+  const env = environment(() => json({}));
+  try {
+    const {personnel} = await modules();
+    for (const [change, hint] of [
+      [form => {form.label = '名'.repeat(81);}, /1–80/], [form => {form.notes = 'x'.repeat(2001);}, /2000/],
+      [form => {form.personnel.external_code = 'x'.repeat(81);}, /80/], [form => {form.personnel.tag_ids = Array.from({length: 21}, (_, i) => 'tag-' + i);}, /20/],
+      [form => {form.personnel.tag_ids = ['tag-a', 'tag-a'];}, /不同标签/],
+    ]) {const form = personnel.newSubjectDraft(); form.label = '有效名'; change(form); assert.throws(() => personnel.subjectPayload(form, false, true), hint);}
+    assert.equal(businessWrites(env).length, 0);
+  } finally {env.restore();}
+});
+
+test('personnel dictionaries validate all dimensions and retain data while a refresh fails', async () => {
+  const dictionaries = classificationDictionaries(); let malformed = false, mounted, store;
+  const env = environment(() => json(malformed ? {...dictionaries, position: {}} : dictionaries));
+  try {
+    const loaded = await modules(); authorize(loaded.api);
+    mounted = mount({setup() {store = loaded.personnel.usePersonnelDictionaries(); return {};}, render: () => null}); await flush();
+    assert.equal(store.ready.value, true); assert.equal(store.data.value.position[1].id, 'position-old');
+    malformed = true; await store.load(true); assert.equal(store.ready.value, false); assert.equal(store.stale.value, true);
+    assert.equal(store.data.value.position[1].id, 'position-old'); assert.match(store.error.value, /响应不完整/);
+    for (const value of [[], {}, {...dictionaries, tag: [{id: 'bad'}]}]) assert.throws(() => loaded.personnel.parseDictionaries(value), /格式|不完整/);
+  } finally {mounted?.unmount(); env.restore();}
+});
+
+test('personnel dictionary reads coalesce and late/hidden/offline results cannot overwrite a newer generation', async () => {
+  const old = deferred(), newer = deferred(); let requests = 0, mounted, store;
+  const env = environment(() => ++requests === 1 ? old.promise : requests === 2 ? newer.promise : json(classificationDictionaries()));
+  try {
+    const loaded = await modules(); authorize(loaded.api);
+    mounted = mount({setup() {store = loaded.personnel.usePersonnelDictionaries(); return {};}, render: () => null});
+    const first = store.load(); assert.equal(first, store.load()); assert.equal(requests, 1);
+    const second = store.load(true); const current = classificationDictionaries(); current.position[0].name = '新岗位'; newer.resolve(json(current)); await second;
+    old.resolve(json(classificationDictionaries())); await first; assert.equal(store.data.value.position[0].name, '新岗位');
+    loaded.api.connection.visible = false; const count = requests; await store.load(true); await env.clock.advance(30000);
+    assert.equal(requests, count); assert.equal(store.ready.value, false);
+    loaded.api.connection.phase = 'offline'; loaded.api.connection.visible = true; await store.load(); assert.equal(requests, count);
+  } finally {mounted?.unmount(); env.restore();}
+});
+
+test('Records creates a person with an omitted system code and complete metadata from the shared contract', async () => {
+  const dictionaries = classificationDictionaries(), records = []; let mounted;
+  const env = environment((path, init) => {
+    if (path === '/api/subjects' && init.method === 'POST') {const body = JSON.parse(init.body); const item = {...classificationRecord('auto-id', classificationProfile(body.personnel)), ...body, code: 'P-AUTOGENERATED'}; item.personnel = classificationProfile(body.personnel); records.push(item); return json(item, 201);}
+    return classificationResponse(path, init, dictionaries, records);
+  });
+  try {
+    const loaded = await modules(); authorize(loaded.api); mounted = mount(await loaded.component('Records.vue'), {editable: true}); await flush();
+    mounted.state.edit(); mounted.state.form.label = '合成人员'; mounted.state.form.personnel.person_type_id = 'type-internal'; mounted.state.form.personnel.department_id = 'department-team';
+    mounted.state.form.personnel.position_id = 'position-manager'; mounted.state.form.personnel.tag_ids = ['tag-a']; mounted.state.save(); await flush();
+    const writes = businessWrites(env); assert.equal(writes.length, 1); const body = JSON.parse(writes[0].init.body);
+    assert.equal(Object.hasOwn(body, 'code'), false); assert.equal(body.personnel.department_id, 'department-team'); assert.equal(body.personnel.position_id, 'position-manager');
+    assert.deepEqual(body.personnel.tag_ids, ['tag-a']); assert.equal(mounted.state.selected, 'auto-id'); assert.equal(mounted.state.detail.code, 'P-AUTOGENERATED');
+  } finally {mounted?.unmount(); env.restore();}
+});
+
+test('Records saves to the frozen internal ID, not selection changes or a duplicated external_code', async () => {
+  const dictionaries = classificationDictionaries(), profile = classificationProfile({external_code: 'SHARED-REF', position_id: 'position-old', tag_ids: ['tag-old']});
+  const records = [classificationRecord('subject-a', profile), classificationRecord('subject-b', profile)]; let mounted;
+  const env = environment((path, init) => {
+    if (init.method === 'PUT') {const index = records.findIndex(row => path === '/api/subjects/' + row.id); assert.ok(index >= 0); const body = JSON.parse(init.body); records[index] = {...records[index], ...body, personnel: classificationProfile(body.personnel)}; return json(records[index]);}
+    return classificationResponse(path, init, dictionaries, records);
+  });
+  try {
+    const loaded = await modules(); authorize(loaded.api); mounted = mount(await loaded.component('Records.vue'), {editable: true}); await flush();
+    mounted.state.edit(mounted.state.detail); mounted.state.form.label = '只编辑甲'; mounted.state.choose('subject-b'); await flush();
+    mounted.state.save(); await flush();
+    const write = businessWrites(env)[0]; assert.equal(write.path, '/api/subjects/subject-a'); const body = JSON.parse(write.init.body);
+    assert.equal(body.personnel.external_code, 'SHARED-REF'); assert.equal(body.personnel.position_id, 'position-old'); assert.deepEqual(body.personnel.tag_ids, ['tag-old']);
+    assert.equal(Object.hasOwn(body, 'code'), false); assert.notEqual(records[1].label, '只编辑甲'); assert.equal(mounted.state.selected, 'subject-b');
+  } finally {mounted?.unmount(); env.restore();}
+});
+
+test('Records never replaces existing classification with empty defaults when dictionary loading fails', async () => {
+  const dictionaries = classificationDictionaries(), original = classificationProfile({department_id: 'department-old', tag_ids: ['tag-old'], external_code: 'REF'}), records = [classificationRecord('protected', original)]; let mounted;
+  const env = environment((path, init) => path === '/api/personnel/dictionaries' ? json({detail: '字典暂不可用'}, 503) : classificationResponse(path, init, dictionaries, records));
+  try {
+    const loaded = await modules(); authorize(loaded.api); mounted = mount(await loaded.component('Records.vue'), {editable: true}); await flush();
+    mounted.state.edit(mounted.state.detail); mounted.state.form.label = '等待保存'; mounted.state.save(); await flush();
+    assert.equal(businessWrites(env).length, 0); assert.equal(mounted.state.mode, 'edit'); assert.match(mounted.state.error, /保护原分类/);
+    assert.equal(mounted.state.form.personnel.department_id, 'department-old'); assert.deepEqual(mounted.state.form.personnel.tag_ids, ['tag-old']);
+    assert.deepEqual(records[0].personnel, original); assert.equal(loaded.api.connection.auth, 'authenticated');
+    mounted.state.form.clearPersonnel = true; mounted.state.save(); await flush(); assert.equal(businessWrites(env).length, 0);
+  } finally {mounted?.unmount(); env.restore();}
+});
+
+test('Records delayed save confirmation cannot replace a newer filtered selection or close a newer editor', async () => {
+  const dictionaries = classificationDictionaries(), records = [classificationRecord('subject-a'), classificationRecord('subject-b')], pending = deferred(); let mounted;
+  const env = environment((path, init) => {
+    if (init.method === 'PUT') return pending.promise;
+    if (path.startsWith('/api/subjects?')) return json([records[1]]);
+    return classificationResponse(path, init, dictionaries, records);
+  });
+  try {
+    const loaded = await modules(); authorize(loaded.api); mounted = mount(await loaded.component('Records.vue'), {editable: true}); await flush();
+    mounted.state.edit(mounted.state.detail); mounted.state.form.label = '甲已保存'; mounted.state.save(); await flush();
+    mounted.state.mode = null; mounted.state.filters.q = 'subject-b'; mounted.state.applyFilters(); await flush();
+    assert.equal(mounted.state.selected, 'subject-b'); mounted.state.edit(mounted.state.detail); mounted.state.form.label = '乙的新草稿';
+    pending.resolve(json({...records[0], label: '甲已保存'})); await flush();
+    assert.equal(mounted.state.selected, 'subject-b'); assert.equal(mounted.state.detail.id, 'subject-b'); assert.equal(mounted.state.mode, 'edit'); assert.equal(mounted.state.form.label, '乙的新草稿');
+    assert.equal(businessWrites(env).length, 1);
+  } finally {mounted?.unmount(); env.restore();}
+});
+
+test('Records requires explicit clearance for face-to-object conversion and transmits personnel null only after confirmation', async () => {
+  const dictionaries = classificationDictionaries(), records = [classificationRecord('convert', classificationProfile({position_id: 'position-manager'}))]; let mounted;
+  const env = environment((path, init) => {
+    if (init.method === 'PUT') {Object.assign(records[0], JSON.parse(init.body)); return json(records[0]);}
+    return classificationResponse(path, init, dictionaries, records);
+  });
+  try {
+    const loaded = await modules(); authorize(loaded.api); mounted = mount(await loaded.component('Records.vue'), {editable: true}); await flush();
+    mounted.state.edit(mounted.state.detail); mounted.state.form.mode = 'object'; mounted.state.save(); await flush();
+    assert.equal(businessWrites(env).length, 0); assert.match(mounted.state.error, /明确确认/);
+    mounted.state.form.clearPersonnel = true; mounted.state.save(); await flush();
+    const body = JSON.parse(businessWrites(env)[0].init.body); assert.equal(body.mode, 'object'); assert.equal(body.personnel, null); assert.equal(Object.hasOwn(body, 'code'), false);
+  } finally {mounted?.unmount(); env.restore();}
+});
+
+test('Records sends combinable server filters, ignores late old results, and resets without business writes', async () => {
+  const dictionaries = classificationDictionaries(), records = [classificationRecord('initial')], slow = deferred(), fast = deferred(); let mounted;
+  const env = environment((path, init) => {
+    const url = new URL(path, 'https://fixture.invalid');
+    if (url.pathname === '/api/subjects' && url.searchParams.has('q')) return url.searchParams.get('q') === 'first' ? slow.promise : fast.promise;
+    return classificationResponse(path, init, dictionaries, records);
+  });
+  try {
+    const loaded = await modules(); authorize(loaded.api); mounted = mount(await loaded.component('Records.vue'), {editable: true}); await flush();
+    mounted.state.filters.q = 'first'; mounted.state.applyFilters(); await flush();
+    Object.assign(mounted.state.filters, {q: ' 姓名%_ ', mode: 'face', person_type_id: 'type-internal', department_id: 'department-root', position_id: 'position-manager', tag_ids: ['tag-a', 'tag-b'], unclassified: 'false', include_subdepartments: true});
+    mounted.state.applyFilters(); await flush(); fast.resolve(json([classificationRecord('new')])); await flush(); slow.resolve(json([classificationRecord('old')])); await flush();
+    assert.deepEqual(mounted.state.rows.map(row => row.id), ['new']); assert.equal(mounted.state.selected, 'new');
+    const query = new URL(env.calls.filter(call => call.path.startsWith('/api/subjects?')).at(-1).path, 'https://fixture.invalid').searchParams;
+    assert.equal(query.get('q'), '姓名%_'); assert.equal(query.get('department_id'), 'department-root'); assert.equal(query.get('include_subdepartments'), 'true');
+    assert.equal(query.get('position_id'), 'position-manager'); assert.deepEqual(query.getAll('tag_id'), ['tag-a', 'tag-b']); assert.equal(query.get('unclassified'), 'false');
+    mounted.state.resetFilters(); await flush(); assert.equal(mounted.state.filters.q, ''); assert.equal(mounted.state.listQuery, ''); assert.deepEqual(mounted.state.rows.map(row => row.id), ['initial']);
+    assert.equal(businessWrites(env).length, 0);
+  } finally {mounted?.unmount(); env.restore();}
+});
+
+test('Records filter failure retains stale results and shows the server error rather than an empty success', async () => {
+  const dictionaries = classificationDictionaries(), records = [classificationRecord('existing')]; let mounted;
+  const env = environment((path, init) => path.startsWith('/api/subjects?') ? json({detail: '分类项不存在或类别不符'}, 422) : classificationResponse(path, init, dictionaries, records));
+  try {
+    const loaded = await modules(); authorize(loaded.api); mounted = mount(await loaded.component('Records.vue'), {editable: true}); await flush();
+    mounted.state.filters.person_type_id = 'invalid'; mounted.state.applyFilters(); await flush();
+    assert.deepEqual(mounted.state.rows.map(row => row.id), ['existing']); assert.equal(mounted.state.listStale, true); assert.equal(mounted.state.error, '分类项不存在或类别不符');
+    loaded.api.connection.phase = 'offline'; const count = env.calls.length; mounted.state.applyFilters(); mounted.state.save(); await env.clock.advance(30000);
+    assert.equal(env.calls.filter(call => call.init.method && call.init.method !== 'GET').length, 0); assert.ok(env.calls.length <= count + 1, 'only a deduplicated service probe may occur');
+  } finally {mounted?.unmount(); env.restore();}
+});
+
+test('shared real subject form separates person dimensions, preserves disabled references, and omits person inputs for objects', async () => {
+  const dictionaries = classificationDictionaries(), env = environment(() => json({}));
+  try {
+    const loaded = await modules(); const component = await loaded.component('SubjectFields.vue', true);
+    const original = loaded.personnel.newSubjectDraft(classificationRecord('legacy', classificationProfile({position_id: 'position-old', tag_ids: ['tag-old']})));
+    const props = {modelValue: original, creating: false, dictionaries, dictionariesReady: true};
+    const html = await renderToString(Vue.createSSRApp(component, props));
+    assert.match(html, /姓名 \/ 显示名/); assert.match(html, /人员类型/); assert.match(html, /部门 \/ 小组/); assert.match(html, /岗位/); assert.match(html, /标签/); assert.match(html, /工程部 \/ 平台组/);
+    assert.match(html, /岗位不会授予账号权限/); const old = html.match(/<option[^>]*value="position-old"[^>]*>/)[0]; assert.doesNotMatch(old, /disabled/);
+    const freshHtml = await renderToString(Vue.createSSRApp(component, {...props, creating: true, modelValue: loaded.personnel.newSubjectDraft()}));
+    assert.match(freshHtml, /留空由系统自动生成/); assert.match(freshHtml.match(/<option[^>]*value="position-old"[^>]*>/)[0], /disabled/);
+    const objectHtml = await renderToString(Vue.createSSRApp(component, {...props, creating: true, modelValue: loaded.personnel.newSubjectDraft(undefined, 'object')}));
+    assert.doesNotMatch(objectHtml, /aria-label="人员类型"|仅作参考，可重复；不代替系统编号|<legend>标签/);
+    for (const parent of ['Records.vue', 'Dashboard.vue']) assert.match(readFileSync(resolve(root, 'src', parent), 'utf8'), /<SubjectFields\s+v-model=/);
+  } finally {env.restore();}
+});
+
+test('shared subject form emits full draft updates without erasing the original metadata snapshot', async () => {
+  const env = environment(() => json({})); let mounted;
+  try {
+    const loaded = await modules(); const dictionaries = classificationDictionaries();
+    const props = Vue.reactive({modelValue: loaded.personnel.newSubjectDraft(classificationRecord('form', classificationProfile({position_id: 'position-old'}))), creating: false, dictionaries, dictionariesReady: true});
+    mounted = mount(await loaded.component('SubjectFields.vue', true), {...props, 'onUpdate:modelValue': value => {props.modelValue = value;}});
+    const select = allNodes(mounted.tree).find(node => node.type === 'select' && node['aria-label'] === '人员类型');
+    select.onChange({target: {value: 'type-visitor'}}); await flush();
+    assert.equal(props.modelValue.personnel.person_type_id, 'type-visitor'); assert.equal(props.modelValue.personnel.position_id, 'position-old');
+    assert.equal(props.modelValue.originalPersonnel.position_id, 'position-old'); assert.equal(props.modelValue.code, 'P-form');
+  } finally {mounted?.unmount(); env.restore();}
+});
+
+test('Dashboard live-new uses the same automatic-code metadata payload and preserves the created ID on photo failure', async () => {
+  const dictionaries = classificationDictionaries(), records = []; let mounted;
+  const env = environment((path, init) => {
+    if (path.startsWith('/api/camera/frame')) return new Response('synthetic-frame-only', {headers: {'Content-Type': 'image/jpeg'}});
+    if (path === '/api/subjects' && init.method === 'POST') {const body = JSON.parse(init.body); const created = {...classificationRecord('created-internal-id', classificationProfile(body.personnel)), label: body.label}; records.push(created); return json(created, 201);}
+    if (path.endsWith('/photos')) return json({detail: '合成照片保存失败'}, 422);
+    return classificationResponse(path, init, dictionaries, records);
+  });
+  try {
+    const loaded = await modules(); authorize(loaded.api);
+    const camera = {id: 'laptop', state: 'online', frame_version: 1, size: [1280, 720], faces: [], detections: [], fps: 1, mode: 'face', last_session: null};
+    mounted = mount(await loaded.component('Dashboard.vue'), {camera, counts: null, canPublish: false, canEnroll: true, liveFresh: true, control: {stop() {}}}); await flush(); mounted.state.selection = 'history';
+    await mounted.state.openLiveAdd(); mounted.state.enrollMode = 'new'; await flush();
+    mounted.state.newRecord.label = '实时合成人员'; mounted.state.newRecord.personnel.external_code = 'REF'; mounted.state.newRecord.personnel.person_type_id = 'type-visitor';
+    await mounted.state.saveLiveAdd(); const writes = businessWrites(env);
+    assert.equal(writes.length, 2); assert.equal(writes[0].path, '/api/subjects'); const body = JSON.parse(writes[0].init.body);
+    assert.equal(Object.hasOwn(body, 'code'), false); assert.equal(body.personnel.external_code, 'REF'); assert.equal(body.personnel.person_type_id, 'type-visitor');
+    assert.equal(writes[1].path, '/api/subjects/created-internal-id/photos'); assert.equal(mounted.state.selectedRecord, 'created-internal-id'); assert.equal(mounted.state.enrollMode, 'existing');
+    assert.match(mounted.state.enrollError, /档案已创建.*合成照片保存失败/); const count = writes.length; await env.clock.advance(20000); assert.equal(businessWrites(env).length, count);
+  } finally {mounted?.unmount(); env.restore();}
+});
+
+test('Dashboard failed dictionary load blocks live-new before another frame fetch or archive write', async () => {
+  const dictionaries = classificationDictionaries(); let mounted;
+  const env = environment((path, init) => path === '/api/personnel/dictionaries' ? json({detail: '字典不可用'}, 503) : path.startsWith('/api/camera/frame') ? new Response('synthetic-preview', {headers: {'Content-Type': 'image/jpeg'}}) : classificationResponse(path, init, dictionaries, []));
+  try {
+    const loaded = await modules(); authorize(loaded.api); const camera = {state: 'online', frame_version: 1, size: [1280, 720], faces: [], detections: [], mode: 'face'};
+    mounted = mount(await loaded.component('Dashboard.vue'), {camera, counts: null, canPublish: false, canEnroll: true, liveFresh: true, control: {stop() {}}}); await flush(); mounted.state.selection = 'history';
+    await mounted.state.openLiveAdd(); mounted.state.enrollMode = 'new'; await flush(); mounted.state.newRecord.label = '等待字典';
+    const before = env.calls.filter(call => call.path.startsWith('/api/camera/frame')).length; await mounted.state.saveLiveAdd();
+    assert.equal(env.calls.filter(call => call.path.startsWith('/api/camera/frame')).length, before); assert.equal(businessWrites(env).length, 0); assert.match(mounted.state.enrollError, /保护原分类/);
+  } finally {mounted?.unmount(); env.restore();}
+});
+
+test('dictionary management saves independent dimensions, disables references, reports delete 409 and accepts unreferenced 204', async () => {
+  const dictionaries = classificationDictionaries(); let mounted, changed = 0;
+  const env = environment((path, init) => init.method === 'DELETE' ? path.endsWith('/position-old') ? json({detail: '分类项仍被档案或子部门引用，请停用'}, 409) : new Response(null, {status: 204}) : json({id: 'new-term'}));
+  try {
+    const loaded = await modules(); authorize(loaded.api); mounted = mount(await loaded.component('PersonnelDictionaries.vue'), {dictionaries, ready: true, canManage: true, onChanged: () => changed++});
+    mounted.state.kind = 'department'; await flush(); Object.assign(mounted.state.form, {name: '新小组', parent_id: 'department-root'}); await mounted.state.save();
+    let write = businessWrites(env)[0]; assert.equal(write.path, '/api/personnel/dictionaries/department'); assert.deepEqual(JSON.parse(write.init.body), {name: '新小组', enabled: true, parent_id: 'department-root'});
+    mounted.state.kind = 'position'; await flush(); mounted.state.edit(dictionaries.position[0]); mounted.state.form.enabled = false; await mounted.state.save();
+    write = businessWrites(env)[1]; assert.equal(write.path, '/api/personnel/dictionaries/position/position-manager'); assert.equal(JSON.parse(write.init.body).enabled, false);
+    await mounted.state.remove(dictionaries.position[1]); assert.equal(mounted.state.error, '分类项仍被档案或子部门引用，请停用');
+    const count = businessWrites(env).length; await env.clock.advance(30000); assert.equal(businessWrites(env).length, count);
+    await mounted.state.remove(dictionaries.position[0]); assert.equal(changed, 3); assert.match(mounted.state.message, /已删除/);
+    assert.ok(businessWrites(env).every(call => !call.path.startsWith('/api/accounts') && !call.path.startsWith('/api/roles')));
+  } finally {mounted?.unmount(); env.restore();}
+});
+
+test('dictionary management denies missing permission, unconfirmed dictionaries and offline writes', async () => {
+  for (const condition of ['permission', 'dictionary', 'offline']) {
+    const env = environment(() => json({})); let mounted;
+    try {
+      const loaded = await modules(); authorize(loaded.api); mounted = mount(await loaded.component('PersonnelDictionaries.vue'), {dictionaries: classificationDictionaries(), ready: condition !== 'dictionary', canManage: condition !== 'permission'});
+      mounted.state.form.name = '不应写入'; if (condition === 'offline') loaded.api.connection.phase = 'offline';
+      await mounted.state.save(); await mounted.state.remove(classificationDictionaries().tag[0]); await flush();
+      assert.equal(businessWrites(env).length, 0, condition);
+    } finally {mounted?.unmount(); env.restore();}
+  }
+});
+
+test('dictionary write completion cannot overwrite a newer dimension draft and unmount cancels late UI effects', async () => {
+  const first = deferred(), second = deferred(); let count = 0, mounted, changed = 0;
+  const env = environment(() => ++count === 1 ? first.promise : second.promise);
+  try {
+    const loaded = await modules(); authorize(loaded.api); mounted = mount(await loaded.component('PersonnelDictionaries.vue'), {dictionaries: classificationDictionaries(), ready: true, canManage: true, onChanged: () => changed++});
+    mounted.state.form.name = '旧请求'; const saving = mounted.state.save(); await flush(); mounted.state.kind = 'position'; await flush(); mounted.state.form.name = '新维度草稿';
+    first.resolve(json({id: 'old-result'})); await saving; assert.equal(mounted.state.form.name, '新维度草稿'); assert.equal(mounted.state.kind, 'position'); assert.equal(changed, 1);
+    const late = mounted.state.save(); await flush(); mounted.unmount(); mounted = null; second.resolve(json({id: 'late-result'})); await late;
+    assert.equal(changed, 1); assert.equal(businessWrites(env).length, 2);
+  } finally {mounted?.unmount(); env.restore();}
+});
+
+test('App dictionary maintenance permission uses the explicit three-permission combination, independent of role and personnel titles', async () => {
+  const actor = {...user, role: '项目经理', role_id: 'custom-role', permissions: ['subjects.read', 'subjects.write', 'accounts.manage']};
+  const env = environment(path => path === '/_service/status' ? json(ready()) : path === '/api/me' ? json(actor) : json([])); let mounted;
+  try {
+    const loaded = await modules(); mounted = mount(await loaded.component('App.vue')); await flush(); assert.equal(mounted.state.canManageDictionaries, true);
+    mounted.state.user.permissions = ['subjects.read', 'subjects.write']; assert.equal(mounted.state.canManageDictionaries, false);
+    mounted.state.user.permissions = ['accounts.manage']; assert.equal(mounted.state.canManageDictionaries, false);
+    mounted.state.user.permissions = ['subjects.read', 'subjects.write', 'accounts.manage']; mounted.state.user.role = '任何自定义名称'; assert.equal(mounted.state.canManageDictionaries, true);
+  } finally {mounted?.unmount(); env.restore();}
+});
+
+test('real Records template shows unclassified legacy data, classification filters and permission-gated dictionary maintenance', async () => {
+  const dictionaries = classificationDictionaries(), legacy = classificationRecord('legacy'); delete legacy.personnel;
+  const env = environment((path, init) => classificationResponse(path, init, dictionaries, [legacy]));
+  try {
+    const loaded = await modules(); authorize(loaded.api);
+    const Records = await loaded.component('Records.vue', true, `import {onServerPrefetch} from 'vue'; onServerPrefetch(async () => { await load(); });`);
+    const html = await renderToString(Vue.createSSRApp(Records, {editable: true, canManageDictionaries: false}));
+    assert.match(html, /筛选识别档案/); assert.match(html, /姓名 \/ 系统编号 \/ 参考工号/); assert.match(html, /人员类型/); assert.match(html, /部门 \/ 小组/); assert.match(html, /岗位/); assert.match(html, /未分类/); assert.match(html, /P-legacy/);
+    assert.doesNotMatch(html, /维护分类字典<\/button>/);
+    const managed = await renderToString(Vue.createSSRApp(Records, {editable: true, canManageDictionaries: true})); assert.match(managed, /维护分类字典<\/button>/);
   } finally {env.restore();}
 });

@@ -3,19 +3,24 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ContactRound, ImagePlus, Plus, RefreshCw, ScanFace, Search, Trash2, X } from 'lucide-vue-next'
 import { api as baseApi, businessReady, connection, ensureAvailable, errorText, formatTime, json, modeLabels, RequestScope, uploadBatches } from './api'
 import type { ApiOptions } from './api'
-import type { RecognitionMode } from './api'
+import type { RecognitionMode, SubjectRecord } from './api'
+import { emptySubjectFilters, newSubjectDraft, personnelLabels, subjectPayload, subjectQuery, termLabel, usePersonnelDictionaries } from './personnel'
+import SubjectFields from './SubjectFields.vue'
+import PersonnelDictionaries from './PersonnelDictionaries.vue'
 
-interface RecordItem { id: string; code: string; label: string; notes: string; enabled: boolean; active_revision: number | null; mode: RecognitionMode; updated_at: number }
+type RecordItem = SubjectRecord
 interface Photo { id: string; filename: string; created_at: number }
 interface Job { id: string; mode: RecognitionMode; revision: number; state: string; error: string | null; progress: number; total: number; issues: Record<string, string>; created_at: number }
 interface Detail extends RecordItem { photos: Photo[]; jobs: Job[]; photo_limit: number; batch_limit: number }
 interface UploadError { filename: string; status: number; detail: string }
 interface BatchResult { accepted: { id: string; filename: string }[]; errors: UploadError[] }
-const props = defineProps<{ editable: boolean }>()
+const props = defineProps<{ editable: boolean; canManageDictionaries?: boolean }>()
 const scope = new RequestScope()
+const dictionaries = usePersonnelDictionaries()
+const dictionaryOpen = ref(false)
 let confirmedWrites = 0
 async function api<T>(path: string, init: ApiOptions = {}): Promise<T> {
-  const value = await baseApi<T>(path, { ...init, signal: scope.signal })
+  const value = await baseApi<T>(path, { ...init, signal: init.signal ?? scope.signal })
   if (!['GET', 'HEAD'].includes((init.method ?? 'GET').toUpperCase())) confirmedWrites += 1
   return value
 }
@@ -24,16 +29,21 @@ const listStale = ref(true)
 const detailStale = ref(true)
 const updatedAt = ref(0)
 let listRequest: Promise<void> | undefined
+let listGeneration = 0
+let listController: AbortController | undefined
 let detailRequest: { id: string; promise: Promise<void> } | undefined
 let detailGeneration = 0
 const rows = ref<RecordItem[]>([])
 const selected = ref('')
 const detail = ref<Detail | null>(null)
-const query = ref('')
+const filters = reactive(emptySubjectFilters())
+const listQuery = ref('')
+const filterFields = [{ kind: 'person_type', key: 'person_type_id' }, { kind: 'department', key: 'department_id' }, { kind: 'position', key: 'position_id' }] as const
 const error = ref('')
 const busy = ref(false)
 const mode = ref<'create' | 'edit' | null>(null)
-const form = reactive({ code: '', label: '', notes: '', enabled: true, mode: 'face' as RecognitionMode })
+const form = ref(newSubjectDraft())
+const editTarget = ref('')
 const photoPage = ref(0)
 const pageSize = 30
 const uploadState = ref<{ record: string; total: number; processed: number; added: number; errors: UploadError[] } | null>(null)
@@ -50,19 +60,21 @@ const photoPages = computed(() => Math.max(1, Math.ceil((detail.value?.photos.le
 const visiblePhotos = computed(() => detail.value?.photos.slice(photoPage.value * pageSize, (photoPage.value + 1) * pageSize) ?? [])
 const states: Record<string, string> = { queued: '排队中', running: '处理中', published: '已发布', failed: '失败', superseded: '已被新版替代' }
 let timer: number
-const filtered = computed(() => rows.value.filter(row =>
-  [row.code, row.label].some(value => value.toLowerCase().includes(query.value.trim().toLowerCase()))))
+const filtered = computed(() => rows.value)
 
 function readAll(): Promise<void> {
   if (listRequest) return listRequest
+  const generation = listGeneration
+  listController = new AbortController()
+  const signal = listController.signal
   listRequest = (async () => {
     try {
-      const value = await api<RecordItem[]>('/api/subjects')
-      if (scope.signal.aborted) return
+      const value = await api<RecordItem[]>('/api/subjects' + (listQuery.value ? '?' + listQuery.value : ''), { signal })
+      if (scope.signal.aborted || signal.aborted || generation !== listGeneration) return
       if (!Array.isArray(value)) throw new Error('档案列表响应格式无效')
       rows.value = value; listLoaded.value = true; listStale.value = false
-    } catch (error) { listStale.value = true; throw error }
-    finally { listRequest = undefined }
+    } catch (error) { if (generation === listGeneration) listStale.value = true; throw error }
+    finally { if (generation === listGeneration) listRequest = undefined }
   })()
   return listRequest
 }
@@ -88,19 +100,40 @@ function open(id: string): Promise<void> {
 }
 async function load() {
   if (!businessReady.value || !connection.visible || connection.revalidating) return
+  const generation = listGeneration
   try {
     await readAll()
+    if (generation !== listGeneration || scope.signal.aborted) return
     if (selected.value && rows.value.some(row => row.id === selected.value)) await open(selected.value)
     else if (rows.value[0]) await open(rows.value[0].id)
     else { selected.value = ''; detail.value = null }
-    error.value = ''
-  } catch (err) { if (!scope.signal.aborted) error.value = errorText(err) }
+    if (generation === listGeneration) error.value = ''
+  } catch (err) { if (!scope.signal.aborted && generation === listGeneration) error.value = errorText(err) }
 }
 
 function edit(item?: RecordItem) {
-  Object.assign(form, item ? { code: item.code, label: item.label, notes: item.notes, enabled: item.enabled, mode: item.mode }
-    : { code: '', label: '', notes: '', enabled: true, mode: 'face' })
-  mode.value = item ? 'edit' : 'create'
+  if (!props.editable || !ensureAvailable()) return
+  if (item && (detailStale.value || detail.value?.id !== item.id)) { error.value = '档案详情尚未确认，请刷新后再编辑，以保护原分类'; return }
+  try { form.value = newSubjectDraft(item); editTarget.value = item?.id ?? ''; error.value = ''; mode.value = item ? 'edit' : 'create' }
+  catch (err) { error.value = errorText(err) }
+}
+
+function applyFilters() {
+  if (!ensureAvailable()) return
+  try {
+    const query = subjectQuery(filters)
+    listGeneration += 1; listController?.abort(); listRequest = undefined
+    detailGeneration += 1; detailRequest = undefined
+    listStale.value = true; detailStale.value = true; listQuery.value = query
+    void load()
+  } catch (err) { error.value = errorText(err) }
+}
+function resetFilters() { Object.assign(filters, emptySubjectFilters()); applyFilters() }
+function dictionaryChanged() { void dictionaries.load(true); void load() }
+function personnelSummary(item: RecordItem) {
+  if (item.mode !== 'face') return ''
+  const value = item.personnel
+  return [value?.person_type?.name, value?.department?.name, value?.position?.name, ...(value?.tags?.map(term => term.name) ?? [])].filter(Boolean).join(' · ') || '未分类'
 }
 
 async function action(operation: () => Promise<void>) {
@@ -113,13 +146,24 @@ async function action(operation: () => Promise<void>) {
 }
 
 function save() {
+  if (!props.editable || !mode.value) return
+  const savedMode = mode.value, savedForm = form.value, target = editTarget.value
+  const viewGeneration = listGeneration, viewSelection = selected.value
+  const ownsView = () => viewGeneration === listGeneration && viewSelection === selected.value && (savedMode === 'create' || viewSelection === target)
   void action(async () => {
     const base = '/api/subjects'
-    const item = mode.value === 'create' ? await api<RecordItem>(base, json('POST', form))
-      : await api<RecordItem>(base + '/' + selected.value, json('PUT', form))
-    mode.value = null
+    const payload = subjectPayload(savedForm, savedMode === 'edit', dictionaries.ready.value)
+    const item = savedMode === 'create' ? await api<RecordItem>(base, json('POST', payload))
+      : await api<RecordItem>(base + '/' + encodeURIComponent(target), json('PUT', payload))
+    if (form.value === savedForm && mode.value === savedMode && editTarget.value === target) mode.value = null
+    if (!ownsView()) { listStale.value = true; return }
     await readAll()
-    await open(item.id)
+    if (!ownsView()) return
+    if (rows.value.some(row => row.id === item.id)) await open(item.id)
+    else {
+      error.value = '档案已保存；当前筛选未包含该档案。'
+      if (!rows.value.some(row => row.id === selected.value)) { selected.value = ''; detail.value = null; if (rows.value[0]) await open(rows.value[0].id) }
+    }
   })
 }
 
@@ -193,26 +237,42 @@ onMounted(() => {
     }
   }, 10000)
 })
-watch(businessReady, ready => { if (!ready) { listStale.value = true; detailStale.value = true; mode.value = null } })
+watch(businessReady, ready => { if (!ready) { listGeneration += 1; listController?.abort(); listRequest = undefined; listStale.value = true; detailStale.value = true; mode.value = null; dictionaryOpen.value = false } })
+watch(() => props.editable, value => { if (!value) mode.value = null })
+watch(() => props.canManageDictionaries, value => { if (!value) dictionaryOpen.value = false })
 watch(() => connection.refreshVersion, () => { if (businessReady.value && connection.visible) void load() })
-onBeforeUnmount(() => { scope.cancel(); detailGeneration += 1; window.clearInterval(timer) })
+onBeforeUnmount(() => { scope.cancel(); listGeneration += 1; listController?.abort(); detailGeneration += 1; window.clearInterval(timer) })
 </script>
 
 <template>
   <div class="page-head">
     <div><h1>识别档案</h1><p>管理人脸和物体参考图片及生效模板。</p></div>
-    <button v-if="editable" class="button primary" type="button" @click="edit()"><Plus :size="17" />新建档案</button>
+    <div class="record-actions">
+      <button v-if="editable && canManageDictionaries" class="button" type="button" :disabled="!businessReady" @click="dictionaryOpen = true">维护分类字典</button>
+      <button v-if="editable" class="button primary" type="button" @click="edit()"><Plus :size="17" />新建档案</button>
+    </div>
   </div>
+  <form class="card filters record-filters" role="search" aria-label="筛选识别档案" @submit.prevent="applyFilters">
+    <label>姓名 / 系统编号 / 参考工号<input v-model="filters.q" maxlength="80" aria-label="搜索档案" placeholder="姓名、编号或工号（可匹配多条）" /></label>
+    <label>识别模式<select v-model="filters.mode"><option value="">全部模式</option><option value="face">人脸识别</option><option value="object">物体识别</option></select></label>
+    <label v-for="field in filterFields" :key="field.kind">{{ personnelLabels[field.kind] }}
+      <select v-model="filters[field.key]" :disabled="!dictionaries.ready.value"><option value="">全部</option><option v-for="term in dictionaries.data.value?.[field.kind] ?? []" :key="term.id" :value="term.id">{{ termLabel(term, dictionaries.data.value?.[field.kind] ?? []) }}</option></select>
+    </label>
+    <label>标签（全部匹配）<select v-model="filters.tag_ids" multiple :disabled="!dictionaries.ready.value" aria-label="筛选标签"><option v-for="term in dictionaries.data.value?.tag ?? []" :key="term.id" :value="term.id">{{ termLabel(term, dictionaries.data.value?.tag ?? []) }}</option></select></label>
+    <label>分类情况<select v-model="filters.unclassified"><option value="">全部</option><option value="true">未分类</option><option value="false">已分类</option></select></label>
+    <label v-if="filters.department_id" class="check"><input v-model="filters.include_subdepartments" type="checkbox" />包含下级部门</label>
+    <button class="button primary" :disabled="!businessReady">筛选</button><button class="button" type="button" :disabled="!businessReady" @click="resetFilters">重置筛选</button>
+  </form>
+  <p v-if="dictionaries.error.value" class="feedback error" role="alert">{{ dictionaries.error.value }}；原分类已保留，人员表单保存暂停。<button class="text-button" type="button" :disabled="dictionaries.loading.value || !businessReady" @click="dictionaries.load(true)">重新加载字典</button></p>
   <p v-if="listStale || detailStale" class="stale-note" role="status">{{ listLoaded ? "档案数据待刷新；保留上次结果" : "档案数据尚未加载" }}<span v-if="updatedAt"> · {{ formatTime(updatedAt) }}</span></p>
   <p v-if="error && !mode" class="feedback error" role="alert">{{ error }}</p>
   <div class="record-layout">
     <section class="card record-list">
-      <label class="search-control"><Search :size="17" /><input v-model="query" placeholder="搜索档案编号或别名" aria-label="搜索档案" /></label>
-      <div v-if="listLoaded && !listStale && !filtered.length" class="empty"><ContactRound :size="28" /><span>{{ query ? '暂无匹配档案' : '暂无人员档案' }}</span></div>
+      <div v-if="listLoaded && !listStale && !filtered.length" class="empty"><ContactRound :size="28" /><span>{{ listQuery ? '暂无匹配档案' : '暂无识别档案' }}</span></div>
       <button v-for="row in filtered" :key="row.id" type="button" :class="{ selected: selected === row.id }"
         @click="choose(row.id)">
         <span class="avatar"><ContactRound :size="17" /></span>
-        <span class="record-name"><b>{{ row.label }}</b><small>{{ row.code }} · {{ modeLabels[row.mode] }}</small></span>
+        <span class="record-name"><b>{{ row.label }}</b><small>{{ row.code }} · {{ modeLabels[row.mode] }}</small><small v-if="row.mode === 'face'" class="record-classification">{{ personnelSummary(row) }}</small></span>
         <span class="status-dot" :class="{ green: row.enabled && row.active_revision }" :title="row.enabled ? '档案启用' : '档案停用'"></span>
       </button>
     </section>
@@ -230,6 +290,11 @@ onBeforeUnmount(() => { scope.cancel(); detailGeneration += 1; window.clearInter
           <div><span>识别模式</span><b>{{ modeLabels[detail.mode] }}</b></div>
           <div><span>生效模板</span><b>{{ detail.active_revision ? 'V' + detail.active_revision : '待构建' }}</b></div>
           <div><span>更新于</span><b>{{ formatTime(detail.updated_at) }}</b></div>
+        </div>
+        <div v-if="detail.mode === 'face'" class="personnel-summary">
+          <p><span>人员类型</span>{{ detail.personnel?.person_type?.name ?? '未分类' }}</p><p><span>部门 / 小组</span>{{ detail.personnel?.department?.name ?? '未分类' }}</p>
+          <p><span>岗位</span>{{ detail.personnel?.position?.name ?? '未分类' }}</p><p><span>标签</span>{{ detail.personnel?.tags?.map(term => term.name).join('、') || '未分类' }}</p>
+          <p><span>参考工号</span>{{ detail.personnel?.external_code || '未填写' }}<small class="dim">仅作参考，可重复</small></p>
         </div>
         <p v-if="detail.notes" class="notes">{{ detail.notes }}</p>
         <div class="subhead"><h3>参考图片 <small>{{ detail.photos.length }} / {{ detail.photo_limit }}</small></h3>
@@ -283,22 +348,27 @@ onBeforeUnmount(() => { scope.cancel(); detailGeneration += 1; window.clearInter
     </section>
     <div v-else class="card empty record-empty"><ContactRound :size="34" /><strong>{{ !listLoaded ? "档案数据暂不可用或尚在加载" : "选择人员档案" }}</strong></div>
   </div>
-  <div v-if="mode && props.editable" class="modal-overlay" @click.self="mode = null">
+  <div v-if="mode && props.editable" class="modal-overlay" @click.self="busy || (mode = null)">
     <form class="card modal" @submit.prevent="save">
       <div class="section-head"><h2>{{ mode === 'create' ? '新建档案' : '编辑档案' }}</h2>
-        <button type="button" class="icon-button" title="关闭" @click="mode = null"><X :size="19" /></button></div>
+        <button type="button" class="icon-button" title="关闭" :disabled="busy" @click="mode = null"><X :size="19" /></button></div>
       <div class="modal-body">
-        <label>档案编号<input v-model.trim="form.code" :disabled="mode === 'edit'" required maxlength="32" pattern="[A-Za-z0-9][A-Za-z0-9_\-]*" placeholder="例如 DEMO-01" /></label>
-        <label>别名<input v-model.trim="form.label" required maxlength="80" /></label>
-        <label>识别模式<select v-model="form.mode" aria-label="识别模式">
-          <option value="face">人脸识别</option><option value="object">物体识别</option>
-        </select></label>
+        <SubjectFields v-model="form" :creating="mode === 'create'" :dictionaries="dictionaries.data.value" :dictionaries-ready="dictionaries.ready.value" :dictionary-error="dictionaries.error.value" :loading="dictionaries.loading.value" :disabled="busy" @retry="dictionaries.load(true)" />
         <p v-if="mode === 'edit' && form.mode !== detail?.mode" class="dim">保存后会用已有图片重新构建所选模式的模板。</p>
-        <label>备注<textarea v-model="form.notes" rows="3" maxlength="2000" /></label>
-        <label class="check"><input v-model="form.enabled" type="checkbox" />启用档案</label>
         <p v-if="error" class="feedback error" role="alert">{{ error }}</p>
-        <button class="button primary" :disabled="busy">保存档案</button>
+        <button class="button primary" :disabled="busy || (form.mode === 'face' && !dictionaries.ready.value)">保存档案</button>
       </div>
     </form>
   </div>
+  <PersonnelDictionaries v-if="dictionaryOpen && editable && canManageDictionaries" :can-manage="!!canManageDictionaries" :dictionaries="dictionaries.data.value" :ready="dictionaries.ready.value" @close="dictionaryOpen = false" @changed="dictionaryChanged" />
 </template>
+
+<style scoped>
+.record-filters label { flex: 1 1 160px; min-width: 140px; }
+.record-filters .check { display: flex; align-items: center; gap: 7px; }
+.record-filters select[multiple] { min-height: 72px; }
+.record-classification { overflow-wrap: anywhere; font-size: 12px; }
+.personnel-summary { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); margin: 14px 0; }
+.personnel-summary p { display: grid; gap: 3px; overflow-wrap: anywhere; }
+.personnel-summary span { color: var(--muted); font-size: 12px; }
+</style>

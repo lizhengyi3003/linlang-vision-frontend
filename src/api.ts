@@ -258,6 +258,13 @@ export const stateLabels: Record<string, string> = {
 export type RecognitionMode = 'face' | 'object'
 export const modeLabels: Record<RecognitionMode, string> = { face: '人脸识别', object: '物体识别' }
 
+export type PersonnelKind = 'person_type' | 'department' | 'position' | 'tag'
+export interface PersonnelTerm { id: string; kind: PersonnelKind; name: string; parent_id: string | null; enabled: boolean; selectable: boolean }
+export type PersonnelDictionaries = Record<PersonnelKind, PersonnelTerm[]>
+export interface PersonnelInput { external_code: string | null; person_type_id: string | null; department_id: string | null; position_id: string | null; tag_ids: string[] }
+export interface PersonnelProfile extends PersonnelInput { person_type: PersonnelTerm | null; department: PersonnelTerm | null; position: PersonnelTerm | null; tags: PersonnelTerm[] }
+export interface SubjectRecord { id: string; code: string; label: string; notes: string; enabled: boolean; mode: RecognitionMode; active_revision: number | null; updated_at: number; personnel?: PersonnelProfile | null }
+
 export interface User { id: string; username: string; role: string; role_id: string; permissions: string[] }
 export interface Face { status: string; message: string; box?: number[]; code?: string; label?: string; score?: number; detector_label?: string }
 export interface Camera {
