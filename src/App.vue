@@ -49,6 +49,7 @@ let authorityEpoch = 0
 interface RequestToken { actor: string | null; epoch: number; generation: number; identity: number }
 interface MeFlight { token: RequestToken; controller: AbortController; promise: Promise<void> }
 let meFlight: MeFlight | undefined
+let loginAttempt: { controller: AbortController } | undefined
 let snapshotFlight: { token: RequestToken; promise: Promise<void> } | undefined
 let disposed = false
 let captureEpoch = 0
@@ -158,6 +159,11 @@ function clearPrivate() {
   countsSummary.value = { state: 'not_requested' }; snapshotFlight = undefined
 }
 function abandonMe() { const old = meFlight; meFlight = undefined; old?.controller.abort() }
+function retireLogin(attempt = loginAttempt) {
+  if (!attempt || loginAttempt !== attempt) return
+  loginAttempt = undefined; attempt.controller.abort()
+  password.value = ''; signingIn.value = false; initializing.value = false
+}
 function validUser(value: User) {
   return value && typeof value.id === 'string' && value.id.length > 0 && typeof value.username === 'string'
     && Array.isArray(value.permissions) && value.permissions.every(key => typeof key === 'string')
@@ -210,7 +216,7 @@ function closeEvents(stopCapture = false) {
   if (stopCapture) control.stop()
 }
 function reset() {
-  authorityEpoch += 1; abandonMe(); invalidateRequests(); closeEvents(true)
+  authorityEpoch += 1; retireLogin(); abandonMe(); invalidateRequests(); closeEvents(true)
   user.value = null; clearPrivate(); cancelNavigationContext()
   connection.revalidating = false; initializing.value = false
   identityVersion.value += 1
@@ -296,26 +302,29 @@ async function recheck() {
   await probeStatus()
 }
 async function login() {
-  if (signingIn.value) return
+  if (signingIn.value || disposed) return
+  const attempt = { controller: new AbortController() }
+  loginAttempt = attempt
   signingIn.value = true; loginError.value = ''; connection.notice = ''
-  const epoch = ++authorityEpoch
+  authorityEpoch += 1
   abandonMe(); cancelNavigationContext()
   let token = requestToken()
+  const currentAttempt = () => loginAttempt === attempt && owns(token)
   try {
     if (connection.phase !== 'ready') await probeStatus()
-    if (!owns(token)) return
+    if (!currentAttempt()) return
     if (connection.phase !== 'ready') throw new ApiError(0, serviceMessage.value, 'SERVICE_UNCONFIRMED', 'unavailable')
-    const value = await api<User>('/api/login', { ...json('POST', { username: username.value.trim(), password: password.value }), bypassGate: true })
-    if (!owns(token)) return
+    const value = await api<User>('/api/login', { ...json('POST', { username: username.value.trim(), password: password.value }), bypassGate: true, signal: attempt.controller.signal })
+    if (!currentAttempt()) return
     if (!validUser(value)) throw new Error('账号响应格式无效')
     invalidateRequests(); closeEvents(true); clearPrivate(); user.value = value; connection.revalidating = false; setLocalLock(false); setAuthentication('authenticated')
     identityVersion.value += 1; connection.refreshVersion += 1
     token = requestToken()
     await nextTick(); await refreshSnapshot(); await settlePageReads()
-    if (owns(token)) bindEvents()
+    if (currentAttempt()) bindEvents()
   } catch (error) {
-    if (owns(token)) { loginError.value = errorText(error); if (error instanceof ApiError && error.status === 403) setAuthentication('forbidden') }
-  } finally { if (epoch === authorityEpoch) { password.value = ''; signingIn.value = false; initializing.value = false } }
+    if (currentAttempt()) { loginError.value = errorText(error); if (error instanceof ApiError && error.status === 403) setAuthentication('forbidden') }
+  } finally { retireLogin(attempt) }
 }
 async function logout() {
   const reachable = connection.phase === 'ready'
@@ -378,7 +387,7 @@ onMounted(() => {
   try { writeHistory('replace', navState.value.accepted, false) } catch { /* navigation remains fail-closed */ }
 })
 onBeforeUnmount(() => {
-  disposed = true; authorityEpoch += 1; abandonMe(); closeEvents(true)
+  disposed = true; authorityEpoch += 1; retireLogin(); abandonMe(); closeEvents(true)
   stopMonitoring?.(); removeUnauthorized(); window.clearInterval(tick); window.removeEventListener('hashchange', onHash); window.removeEventListener('popstate', onHash)
 })
 </script>

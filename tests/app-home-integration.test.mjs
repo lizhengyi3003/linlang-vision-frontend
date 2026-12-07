@@ -98,7 +98,7 @@ function environment(hash = '') {
     message(data) {this.onmessage?.({data:JSON.stringify(data)});}
     error() {this.onerror?.({});}
   }
-  install('window', window); install('document', document); install('location', location);
+  install('window', window); install('document', document); install('Document', document.constructor); install('location', location);
   install('navigator', {mediaDevices:devices}); install('WebSocket', Socket); install('EventSource', Events);
   install('fetch', () => {throw new Error('No real HTTP permitted');});
   return {window, location, history, historyCalls, streams, sockets, events, mediaRequests, devices, media, timers, travel,
@@ -114,7 +114,7 @@ function environment(hash = '') {
 }
 
 const renderer = Vue.createRenderer({
-  createElement:type => Object.assign(new EventTarget(), {type, tagName:type.toUpperCase(), props:{}, children:[], parent:null}), createText:text => ({text, children:[]}), createComment:comment => ({comment, children:[]}),
+  createElement:type => Object.assign(new EventTarget(), {type, tagName:type.toUpperCase(), props:{}, children:[], parent:null, getRootNode:() => globalThis.document}), createText:text => ({text, children:[]}), createComment:comment => ({comment, children:[]}),
   insert(node, parent, anchor) {if (node.parent) node.parent.children = node.parent.children.filter(child => child !== node); const index = anchor ? parent.children.indexOf(anchor) : -1; node.parent = parent; index < 0 ? parent.children.push(node) : parent.children.splice(index, 0, node);},
   remove(node) {if (node.parent) node.parent.children = node.parent.children.filter(child => child !== node); node.parent = null;},
   setText(node, text) {node.text = text;}, setElementText(node, text) {node.text = text; node.children = [];},
@@ -133,8 +133,8 @@ function transpile(value, imports = {}) {
   assert.doesNotMatch(code, /(?:from\s*|import\s*)['"]\.{1,2}\//, 'all runtime modules mapped to real source or explicit transport/page doubles');
   return dataURL(code);
 }
-async function loadApp() {
-  const apiURL = transpile(apiSource), api = await import(apiURL);
+async function loadApp(apiModuleSource = apiSource) {
+  const apiURL = transpile(apiModuleSource), api = await import(apiURL);
   const imports = {'./api':apiURL};
   for (const name of ['camera', 'homeRoutes', 'homeNavigation']) imports['./' + name] = transpile(source('src/' + name + '.ts'), imports);
   for (const name of ['Dashboard', 'Records', 'Alerts', 'Assistant', 'Administration']) {
@@ -496,4 +496,107 @@ test('401 during revalidation clears the local identity and revalidation flag wi
     t.api.unauthorized(); await flush(); assert.equal(t.state.user, null); assert.equal(t.api.connection.revalidating, false);
     late.resolve(actor()); await pending; await flush(); assert.equal(t.state.user, null); assert.equal(t.api.connection.auth, 'anonymous');
   } finally {await t.close();}
+});
+
+const jsonResponse = (value, status = 200) => new Response(JSON.stringify(value), {status, headers:{'Content-Type':'application/json'}});
+async function realApiApp(handler) {
+  const env = environment(); let mounted, closed = false;
+  try {
+    const loaded = await loadApp(source('src/api.ts')), calls = [];
+    globalThis.fetch = async (path, options = {}) => {
+      calls.push({path:String(path), options});
+      const value = handler?.(String(path), options); if (value !== undefined) return value;
+      if (path === '/_service/status') return jsonResponse(ready());
+      if (path === '/api/me') return jsonResponse({detail:'synthetic anonymous session'}, 401);
+      if (path === '/api/login') return jsonResponse(actor());
+      if (path === '/api/logout') return new Response(null, {status:204});
+      if (path === '/api/camera') return jsonResponse(cameraValue());
+      if (path === '/api/alerts/counts') return jsonResponse({pending:0, confirmed:0, dismissed:0});
+      throw new Error('Unexpected real-api synthetic request ' + path);
+    };
+    const tree = {children:[]}, application = renderer.createApp(loaded.App), vm = application.mount(tree);
+    mounted = {state:vm.$.setupState, tree, unmount:() => application.unmount()}; await flush();
+    assert.equal(loaded.api.connection.auth, 'anonymous'); assert.equal(mounted.state.user, null);
+    return {...loaded, ...mounted, env, calls, async close() {if (closed) return; closed = true; mounted.unmount(); await flush(); env.restore();}};
+  } catch (error) {mounted?.unmount(); env.restore(); throw error;}
+}
+
+test('real-api snapshot 401 retires the successful login attempt instead of disabling login forever', async () => {
+  const snapshot = deferred();
+  const t = await realApiApp(path => path === '/api/alerts/counts' ? snapshot.promise : undefined);
+  try {
+    t.state.username = 'synthetic-A'; t.state.password = 'synthetic-first-input';
+    const login = t.state.login(); await flush();
+    assert.equal(t.state.user.id, 'A'); assert.equal(t.state.signingIn, true);
+    assert.ok(t.calls.some(call => call.path === '/api/alerts/counts'));
+    snapshot.resolve(jsonResponse({detail:'synthetic expired session'}, 401)); await login; await flush();
+    assert.equal(t.api.connection.auth, 'anonymous'); assert.equal(t.state.user, null);
+    assert.equal(t.state.signingIn, false); assert.equal(t.state.password, '');
+    const submit = nodes(t.tree, node => node.type === 'button' && /login-submit/.test(node.props?.class ?? ''))[0];
+    assert.equal(submit.props.disabled, false);
+  } finally {snapshot.resolve(jsonResponse({}, 401)); await t.close();}
+});
+
+test('real-api old login finally cannot clear a new attempt started by the public 401 callback', async () => {
+  const snapshot = deferred(), secondResponse = deferred(); let posts = 0, secondLogin, retired;
+  const t = await realApiApp(path => path === '/api/alerts/counts' && posts === 1 ? snapshot.promise
+    : path === '/api/login' ? ++posts === 1 ? jsonResponse(actor('A')) : secondResponse.promise : undefined);
+  const remove = t.api.onUnauthorized(() => {
+    retired = {busy:t.state.signingIn, password:t.state.password};
+    t.state.username = 'synthetic-B'; t.state.password = 'synthetic-second-input'; secondLogin = t.state.login();
+  });
+  try {
+    t.state.password = 'synthetic-first-input'; const firstLogin = t.state.login(); await flush();
+    snapshot.resolve(jsonResponse({detail:'synthetic expired session'}, 401)); await firstLogin; await flush();
+    assert.deepEqual(retired, {busy:false, password:''}); assert.equal(posts, 2);
+    assert.equal(t.state.signingIn, true); assert.equal(t.state.password, 'synthetic-second-input'); assert.equal(t.state.user, null);
+    secondResponse.resolve(jsonResponse(actor('B'))); await secondLogin; await flush();
+    assert.equal(t.state.user.id, 'B'); assert.equal(t.state.signingIn, false); assert.equal(t.state.password, '');
+    assert.equal(t.api.connection.auth, 'authenticated'); assert.equal(t.env.events.filter(event => !event.closed).length, 1);
+  } finally {remove(); secondResponse.resolve(jsonResponse(actor('B'))); snapshot.resolve(jsonResponse({}, 401)); await secondLogin; await t.close();}
+});
+
+test('real-api repeated snapshot invalidations retire only their own attempts and preserve the third login', async () => {
+  const firstSnapshot = deferred(), secondSnapshot = deferred(), thirdResponse = deferred();
+  let posts = 0; const restarts = [], observed = [];
+  const t = await realApiApp(path => path === '/api/login' ? ++posts < 3 ? jsonResponse(actor(String(posts))) : thirdResponse.promise
+    : path === '/api/alerts/counts' && posts < 3 ? (posts === 1 ? firstSnapshot.promise : secondSnapshot.promise) : undefined);
+  const remove = t.api.onUnauthorized(() => {
+    observed.push({busy:t.state.signingIn, password:t.state.password});
+    t.state.password = 'synthetic-retry-' + posts; restarts.push(t.state.login());
+  });
+  try {
+    t.state.password = 'synthetic-original'; const first = t.state.login(); await flush();
+    // Older settlePageReads may still be waiting on the newer snapshot; drive both 401s before awaiting old logins.
+    firstSnapshot.resolve(jsonResponse({detail:'first expiry'}, 401)); await flush(); assert.equal(posts, 2);
+    secondSnapshot.resolve(jsonResponse({detail:'second expiry'}, 401)); await flush();
+    assert.equal(posts, 3, JSON.stringify({auth:t.api.connection.auth, user:t.state.user?.id, busy:t.state.signingIn,
+      error:t.state.loginError, observed, requests:t.calls.map(call => call.path)}));
+    await Promise.all([first, restarts[0]]); assert.deepEqual(observed, [{busy:false, password:''}, {busy:false, password:''}]);
+    assert.equal(t.state.signingIn, true); assert.equal(t.state.password, 'synthetic-retry-2'); assert.equal(t.state.user, null);
+    thirdResponse.resolve(jsonResponse(actor('C'))); await restarts[1]; await flush();
+    assert.equal(t.state.user.id, 'C'); assert.equal(t.state.signingIn, false); assert.equal(t.state.password, '');
+  } finally {
+    remove(); firstSnapshot.resolve(jsonResponse({}, 401)); secondSnapshot.resolve(jsonResponse({}, 401)); thirdResponse.resolve(jsonResponse(actor('C')));
+    await Promise.allSettled(restarts); await t.close();
+  }
+});
+
+test('real-api logout and dispose retire pending login requests; late success or failure cannot mutate a newer attempt', async () => {
+  for (const settlement of ['success', 'failure']) {
+    const firstResponse = deferred(), secondResponse = deferred(); let posts = 0;
+    const t = await realApiApp(path => path === '/api/login' ? ++posts === 1 ? firstResponse.promise : secondResponse.promise : undefined);
+    try {
+      t.state.password = 'synthetic-old'; const first = t.state.login(); await flush();
+      const firstRequest = t.calls.find(call => call.path === '/api/login');
+      await t.state.logout(); assert.equal(t.state.signingIn, false); assert.equal(t.state.password, '');
+      assert.equal(firstRequest.options.signal.aborted, true);
+      t.state.password = 'synthetic-new'; const second = t.state.login(); await flush(); assert.equal(posts, 2);
+      settlement === 'success' ? firstResponse.resolve(jsonResponse(actor('A'))) : firstResponse.reject(new Error('synthetic late network failure'));
+      await first; await flush(); assert.equal(t.state.user, null); assert.equal(t.state.signingIn, true); assert.equal(t.state.password, 'synthetic-new');
+      const secondRequest = t.calls.filter(call => call.path === '/api/login')[1]; await t.close();
+      assert.equal(secondRequest.options.signal.aborted, true); assert.equal(t.state.signingIn, false); assert.equal(t.state.password, '');
+      secondResponse.resolve(jsonResponse(actor('B'))); await second; await flush(); assert.equal(t.state.user, null);
+    } finally {firstResponse.resolve(jsonResponse(actor('A'))); secondResponse.resolve(jsonResponse(actor('B'))); await t.close();}
+  }
 });
