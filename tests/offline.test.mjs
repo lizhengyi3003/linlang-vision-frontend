@@ -83,6 +83,12 @@ function moduleURL(source, apiURL, cameraURL) {
   code = code.replace(/from\s*['"]vue['"]/g, 'from ' + JSON.stringify(vueURL));
   if (apiURL) code = code.replace(/from\s*['"]\.\/api['"]/g, 'from ' + JSON.stringify(apiURL));
   if (cameraURL) code = code.replace(/from\s*['"]\.\/camera['"]/g, 'from ' + JSON.stringify(cameraURL));
+  for (const name of ['homeNavigation', 'homeRoutes']) {
+    if (code.includes('./' + name)) code = code.replace(new RegExp('from\\s*[\'\"]\\./' + name + '[\'\"]', 'g'),
+      'from ' + JSON.stringify(moduleURL(readFileSync(resolve(root, 'src', name + '.ts'), 'utf8'))));
+  }
+  code = code.replace(/import\s+(\w+)\s+from\s*['"]\.\.\/package\.json['"];?/g,
+    (_all, name) => 'const ' + name + ' = ' + JSON.stringify(JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8'))) + ';');
   code = code.replace(/import\s+(\w+)\s+from\s*['"]\.\/\w+\.vue['"];?/g, 'const $1 = { render: () => null };');
   code = code.replace(/import\s*\{([^}]+)\}\s*from\s*['"]lucide-vue-next['"];?/g,
     (_all, names) => 'const ' + names.split(',').map(x => x.trim()).filter(Boolean).map(x => x.split(/\s+as\s+/).at(-1) + ' = {render: () => null}').join(', ') + ';');
