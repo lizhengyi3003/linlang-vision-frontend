@@ -2,6 +2,8 @@ import test, {after} from 'node:test';
 import assert from 'node:assert/strict';
 import {resolve,dirname,join,sep} from 'node:path';
 import {constants} from 'node:fs';
+import {PassThrough,Writable} from 'node:stream';
+import * as promotion from './promote.mjs';
 import {promoteLocal,promotionResultFor,createLocalJournal,verifyWindowsAcl,readWindowsAcl,
   verifyPrivateReceiptPath,confirmVisibleRelease,RECEIPT_LIMITS} from './promote.mjs';
 
@@ -407,4 +409,195 @@ test('dedicated base: synthetic launch preserves real LOCALAPPDATA and filters t
       return {status:'verified',release:sha,deployment_id:deployment};}}));
   assert.equal(loaded,1);assert.equal(launched,1);assert.ok(outcome.receipt.startsWith(join(f.dedicated,'ClassVision','release-control')+sep));
   assert.equal(env.LOCALAPPDATA,f.base);assert.equal(env.CLASS_RELEASE_RECEIPT_BASE,f.dedicated);
+});
+
+
+// Synthetic confirmation tests only: no actual console, browser, network or user input.
+function confirmationBrowserFixture(){
+  const handlers={},health={site:'online',home:'unreachable',api:'unavailable',models:{face:'unknown',object:'unknown'},camera:'offline',checked_at:null,age_ms:null,stale:true};
+  const page={on:(name,fn)=>{handlers[name]=fn;},async goto(url){
+    for(const [kind,media] of [['script','application/javascript'],['stylesheet','text/css']])handlers.response({
+      request:()=>({resourceType:()=>kind,redirectedFrom:()=>null}),url:()=> 'https://vision.feichuan.ltd/assets/'+kind,status:()=>200,
+      headerValue:async key=>key==='content-type'?media:null});
+    return {status:()=>200,url:()=>url,request:()=>({redirectedFrom:()=>null}),headerValue:async key=>({'content-type':'text/html','x-class-release':sha,'content-security-policy':"default-src 'self'"}[key]||null)};
+  },waitForFunction:async()=>{},evaluate:async()=>({status:200,media:'application/json',data:health})};
+  const context={route:async()=>{},newPage:async()=>page,close:async()=>{}};
+  return {launch:async()=>({newContext:async()=>context,close:async()=>{}})};
+}
+async function confirmationStreams(value,{prebuffer=false,timeoutMs=200}={}){
+  const input=new PassThrough(),chunks=[],diagnostics=[],states=[];
+  const output=new Writable({write(chunk,encoding,callback){chunks.push(chunk.toString());callback();}});
+  if(prebuffer)input.write(value);
+  const waiting=confirmVisibleRelease({release:sha,timeoutMs,input,output,observe:state=>states.push(state),onDiagnostic:value=>diagnostics.push(value)});
+  let scheduled;if(!prebuffer)scheduled=setImmediate(()=>input.write(value));
+  try{return {accepted:await waiting,states,diagnostics,output:chunks.join('')};}
+  finally{if(scheduled)clearImmediate(scheduled);input.destroy();output.destroy();}
+}
+
+test('confirmation clarity: full command occupies its own line and the prompt explains one Enter and ended PS shell',async()=>{
+  let prompt,questions=0,closed=0;const diagnostics=[];
+  const accepted=await confirmVisibleRelease({release:sha,timeoutMs:100,input:{},output:{},onDiagnostic:d=>diagnostics.push(d),
+    terminalFactory:()=>({question:async value=>{questions++;prompt=value;return 'CONFIRM '+sha;},close:()=>closed++})});
+  assert.equal(accepted,true);assert.equal(questions,1);assert.equal(closed,1);
+  assert.ok(prompt.split('\n').includes('CONFIRM '+sha));assert.match(prompt,/press Enter ONCE/i);assert.match(prompt,/PS>/);
+  assert.deepEqual(diagnostics.map(d=>d.stage),['interface-initializing','question-initialized','answer-returned']);
+  assert.equal(diagnostics.at(-1).exact_match,true);assert.equal(diagnostics.at(-1).received_length,48);
+});
+
+test('confirmation clarity: initialization and question return markers are distinct from physical display or human timing',async()=>{
+  const events=[];let releaseAnswer;
+  const pending=confirmVisibleRelease({release:sha,timeoutMs:200,input:{},output:{},observe:state=>events.push('state:'+state),
+    onDiagnostic:d=>{events.push(d.stage);assert.ok(Number.isInteger(d.elapsed_ms)&&d.elapsed_ms>=0&&d.elapsed_ms<=90000);assert.equal(d.displayed,undefined);assert.equal(d.user_saw,undefined);},
+    terminalFactory:()=>{events.push('factory');return {question:()=>{events.push('question-call');return new Promise(resolve=>{releaseAnswer=resolve;});},close:()=>events.push('close')};}});
+  events.push('caller-return');releaseAnswer('NO');assert.equal(await pending,false);
+  assert.deepEqual(events,['state:prompted','interface-initializing','factory','question-call','question-initialized','caller-return','answer-returned','state:rejected','close']);
+});
+
+test('confirmation clarity: default readline preserves strict complete empty bare whitespace wrong SHA and multiline semantics',async()=>{
+  const cases=[['CONFIRM '+sha+'\r\n',true,48],['\r\n',false,0],['CONFIRM\r\n',false,7],
+    [' CONFIRM '+sha+' \r\n',false,50],['CONFIRM '+'b'.repeat(40)+'\r\n',false,48],['CONFIRM\r\nCONFIRM '+sha+'\r\n',false,7]];
+  for(const [line,accepted,length] of cases){const result=await confirmationStreams(line);
+    assert.equal(result.accepted,accepted);assert.deepEqual(result.states,['prompted',accepted?'confirmed':'rejected']);
+    const returned=result.diagnostics.filter(d=>d.stage==='answer-returned');assert.equal(returned.length,1);
+    assert.equal(returned[0].received_length,length);assert.equal(returned[0].input_type,'string');assert.equal(returned[0].exact_match,accepted);
+    assert.equal(result.diagnostics.filter(d=>d.stage==='question-initialized').length,1);
+    assert.equal(result.output.split('Full-line confirmation: ').length-1,1);
+  }
+});
+
+test('confirmation clarity: a prebuffered CRLF rejects once with empty metadata and no invented next answer',async()=>{
+  const result=await confirmationStreams('\r\nCONFIRM '+sha+'\r\n',{prebuffer:true});
+  assert.equal(result.accepted,false);assert.deepEqual(result.states,['prompted','rejected']);
+  const returned=result.diagnostics.filter(d=>d.stage==='answer-returned');assert.equal(returned.length,1);
+  assert.equal(returned[0].empty,true);assert.equal(returned[0].received_length,0);assert.equal(returned[0].exact_match,false);
+});
+
+test('confirmation clarity: answer classification checks primitive types before touching coercion getters or Proxy slots',()=>{
+  let hooks=0;const hostile={get length(){hooks++;throw Error('synthetic-confirmation-secret');},get [Symbol.toPrimitive](){hooks++;throw Error('synthetic-confirmation-secret');},toJSON(){hooks++;return 'synthetic-confirmation-secret';}};
+  const boxed=new String('CONFIRM '+sha);boxed.toJSON=()=>{hooks++;return 'synthetic-confirmation-secret';};
+  const proxy=new Proxy(hostile,{get(){hooks++;throw Error('synthetic-confirmation-secret');},getOwnPropertyDescriptor(){hooks++;throw Error('synthetic-confirmation-secret');}});
+  for(const answer of [undefined,null,false,42,42n,Symbol('synthetic-confirmation-secret'),()=>{},hostile,boxed,proxy]){
+    const d=promotion.confirmationAnswerDiagnostic(answer,sha,3);assert.equal(d.exact_match,undefined);assert.equal(d.received_length,undefined);
+    assert.doesNotMatch(JSON.stringify(d),/synthetic-confirmation-secret/);
+  }assert.equal(hooks,0);
+});
+
+test('confirmation clarity: string scan and lengths are bounded and unscanned false flags are not invented',()=>{
+  const d=promotion.confirmationAnswerDiagnostic('x'.repeat(5000)+'\u03a9 ',sha,1e9);
+  assert.equal(d.received_length,4096);assert.equal(d.length_capped,true);assert.equal(d.scan_complete,false);
+  assert.equal(d.non_ascii,undefined);assert.equal(d.control,undefined);assert.equal(d.outer_whitespace,true);assert.equal(d.elapsed_ms,90000);
+  const observed=promotion.confirmationAnswerDiagnostic('\t\u03a9'+ 'x'.repeat(5000),sha,2);
+  assert.equal(observed.control,true);assert.equal(observed.non_ascii,true);assert.equal(observed.scan_complete,false);
+  assert.ok(Buffer.byteLength(JSON.stringify(d))<512);
+});
+
+test('confirmation clarity: diagnostic projection copies only bounded own primitive slots without arbitrary keys or hooks',()=>{
+  let hooks=0;const poison={get [Symbol.toPrimitive](){hooks++;throw Error('synthetic-confirmation-secret');},toJSON(){hooks++;return 'synthetic-confirmation-secret';}};
+  const source={stage:'answer-returned',input_type:'string',received_length:48,expected_length:48,elapsed_ms:2,exact_match:true,
+    body:'synthetic-confirmation-secret',input:'synthetic-confirmation-secret',hash:'synthetic-confirmation-secret',stack:'synthetic-confirmation-secret',
+    toJSON(){hooks++;return 'synthetic-confirmation-secret';},get empty(){hooks++;return true;},control:poison};
+  assert.deepEqual(promotion.safeConfirmationDiagnostic(source),{schema:1,stage:'answer-returned',input_type:'string',received_length:48,expected_length:48,elapsed_ms:2,exact_match:true});
+  assert.equal(promotion.safeConfirmationDiagnostic({stage:poison}),undefined);
+  assert.equal(promotion.safeConfirmationDiagnostic(Object.create({stage:'answer-returned'})),undefined);
+  const proxy=new Proxy(source,{getOwnPropertyDescriptor(){hooks++;throw Error('synthetic-confirmation-secret');}});
+  assert.equal(promotion.safeConfirmationDiagnostic(proxy),undefined);assert.equal(hooks,0);
+});
+
+test('confirmation clarity: invalid boxed or coercible releases refuse before constructing a question',async()=>{
+  let hooks=0,questions=0;const boxed=new String(sha);boxed[Symbol.toPrimitive]=()=>{hooks++;return sha;};
+  for(const release of [boxed,{},Symbol('synthetic-confirmation-secret')])await assert.rejects(confirmVisibleRelease({release,timeoutMs:100,input:{},output:{},
+    terminalFactory:()=>{questions++;return {question:async()=>'',close:()=>{}};}}),/LOCAL_RELEASE_SHA_REQUIRED/);
+  assert.equal(hooks,0);assert.equal(questions,0);
+});
+
+test('confirmation clarity: boxed returned answers remain rejected without input getter or toJSON execution',async()=>{
+  let hooks=0;const answer={get length(){hooks++;return 48;},toJSON(){hooks++;return 'synthetic-confirmation-secret';},get [Symbol.toPrimitive](){hooks++;throw Error('synthetic-confirmation-secret');}};
+  const diagnostics=[];let questions=0,closed=0;
+  assert.equal(await confirmVisibleRelease({release:sha,timeoutMs:100,input:{},output:{},onDiagnostic:d=>diagnostics.push(d),
+    terminalFactory:()=>({question:async()=>{questions++;return answer;},close:()=>closed++})}),false);
+  assert.equal(hooks,0);assert.equal(questions,1);assert.equal(closed,1);assert.equal(diagnostics.at(-1).input_type,'object');
+  assert.doesNotMatch(JSON.stringify(diagnostics),/synthetic-confirmation-secret/);
+});
+
+test('confirmation clarity: diagnostics observer errors never replace acceptance or the original input and cleanup error identity',async()=>{
+  for(const answer of ['NO','CONFIRM '+sha]){let calls=0;
+    assert.equal(await confirmVisibleRelease({release:sha,timeoutMs:100,input:{},output:{},onDiagnostic:()=>{calls++;throw Error('synthetic-diagnostic-secret');},
+      terminalFactory:()=>({question:async()=>answer,close:()=>{}})}),answer==='CONFIRM '+sha);assert.ok(calls>=3);}
+  const primary=Object.freeze(new Error('synthetic-input-secret'));const states=[];let closed=0;
+  await assert.rejects(confirmVisibleRelease({release:sha,timeoutMs:100,input:{},output:{},observe:s=>states.push(s),onDiagnostic:()=>{throw Error('synthetic-diagnostic-secret');},
+    terminalFactory:()=>({question:async()=>{throw primary;},close:()=>{closed++;throw Error('synthetic-cleanup-secret');}})}),error=>error===primary);
+  assert.deepEqual(states,['prompted','input_failed']);assert.equal(closed,1);
+});
+
+test('confirmation clarity: abort remains input_timeout with one question and one close',async()=>{
+  const states=[],diagnostics=[];let questions=0,closed=0;const keepAlive=setTimeout(()=>{},100);
+  try{await assert.rejects(confirmVisibleRelease({release:sha,timeoutMs:3,input:{},output:{},observe:s=>states.push(s),onDiagnostic:d=>diagnostics.push(d),
+    terminalFactory:()=>({question:async(_,{signal})=>{questions++;return new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(new Error('synthetic-abort-secret')),{once:true}));},close:()=>closed++})}));
+    assert.deepEqual(states,['prompted','input_timeout']);assert.equal(questions,1);assert.equal(closed,1);
+    assert.equal(diagnostics.at(-1).stage,'input-timeout');assert.equal(diagnostics.at(-1).received_length,undefined);
+  }finally{clearTimeout(keepAlive);}
+});
+
+test('confirmation clarity: rejected async observer work is drained without changing the primary input failure',async()=>{
+  const primary=new Error('synthetic-original-secret');let calls=0;
+  await assert.rejects(confirmVisibleRelease({release:sha,timeoutMs:100,input:{},output:{},onDiagnostic:()=>{calls++;return Promise.reject(new Error('synthetic-observer-secret'));},
+    terminalFactory:()=>({question:async()=>{throw primary;},close:()=>{}})}),error=>error===primary);
+  await new Promise(r=>setImmediate(r));assert.ok(calls>=2);
+});
+
+test('confirmation clarity: private journal and terminal outcome whitelist the same metadata after question closure',async()=>{
+  const f=memoryFs(),stdout=[];let open=false,questions=0,published=0;
+  const result=await promoteLocal(localArgs(null,{journalFactory:()=>createLocalJournal(f.options),loadChromium:async()=>confirmationBrowserFixture(),
+    output:{isTTY:true,write:text=>{if(text.startsWith('Confirmation diagnostic: '))assert.equal(open,false);stdout.push(text);}},
+    terminalFactory:()=>({question:async()=>{open=true;questions++;return 'CONFIRM '+sha;},close:()=>{open=false;}}),
+    publisher:async options=>{published++;await options.onSnapshot({phase:'activation-attempt',release:sha,version_id:version});
+      await options.onSnapshot({phase:'native-active',release:sha,version_id:version,deployment_id:deployment});
+      await options.releaseCheck({origin:'https://vision.feichuan.ltd',sha,purpose:'promotion'});return {status:'verified',release:sha,version_id:version,deployment_id:deployment};}}));
+  const disk=JSON.parse(f.text(result.summary));assert.equal(disk.confirmation_diagnostic.stage,'answer-returned');assert.equal(disk.confirmation_diagnostic.exact_match,true);
+  assert.deepEqual(disk.confirmation_diagnostic,result.contract.confirmation_diagnostic);assert.equal(questions,1);assert.equal(published,1);
+  const records=f.text(result.receipt).trim().split('\n').map(JSON.parse);assert.equal(records.filter(r=>r.phase==='operator-diagnostic').length,3);
+  const line=stdout.find(text=>text.startsWith('Confirmation diagnostic: '));assert.ok(line);assert.deepEqual(JSON.parse(line.slice('Confirmation diagnostic: '.length)),disk.confirmation_diagnostic);
+  assert.ok(Buffer.byteLength(f.text(result.receipt))<=RECEIPT_LIMITS.journalBytes);assert.ok(Buffer.byteLength(f.text(result.summary))<=RECEIPT_LIMITS.summaryBytes);
+});
+
+test('confirmation clarity: journal projection and summary never serialize hostile diagnostic objects or input content',async()=>{
+  let hooks=0;const poison={get [Symbol.toPrimitive](){hooks++;throw Error('synthetic-diagnostic-secret');},toJSON(){hooks++;return 'synthetic-diagnostic-secret';}};
+  const f=memoryFs(),journal=await createLocalJournal(f.options);const diagnostic={stage:'answer-returned',input_type:'string',received_length:7,expected_length:48,elapsed_ms:3,exact_match:false,
+    raw:'synthetic-diagnostic-secret',answer:poison,body:poison,hash:poison,toJSON(){hooks++;return 'synthetic-diagnostic-secret';},get empty(){hooks++;return true;}};
+  journal.observe({phase:'operator-diagnostic',diagnostic});
+  const result=await journal.finalize({publication_status:'failed',confirmation_diagnostic:diagnostic});
+  assert.equal(result.confirmation_diagnostic.received_length,7);assert.equal(hooks,0);
+  assert.doesNotMatch(f.text(journal.receipt)+f.text(result.summary),/synthetic-diagnostic-secret|"raw"|"answer"|"hash"|"body"/);
+});
+
+test('confirmation clarity: diagnostic journal failures preserve publication facts and never call the publisher twice',async()=>{
+  for(const failDomain of [false,true]){const primary=Object.freeze(new Error('synthetic-domain-secret'));const journal=memoryJournal({observe:value=>{if(value.phase==='operator-diagnostic')throw Error('synthetic-observer-secret');}});let published=0;
+    const operation=promoteLocal(localArgs(journal,{loadChromium:async()=>confirmationBrowserFixture(),terminalFactory:()=>({question:async()=> 'CONFIRM '+sha,close:()=>{}}),
+      publisher:async options=>{published++;await options.onSnapshot({phase:'activation-attempt',release:sha,version_id:version});
+        await options.onSnapshot({phase:'native-active',release:sha,version_id:version,deployment_id:deployment});
+        await options.releaseCheck({origin:'https://vision.feichuan.ltd',sha,purpose:'promotion'});if(failDomain)throw primary;
+        return {status:'verified',release:sha,version_id:version,deployment_id:deployment};}}));
+    await assert.rejects(operation,error=>failDomain?error===primary:error.code==='LOCAL_PUBLISHED_EVIDENCE_INCOMPLETE');
+    const report=failDomain?promotionResultFor(primary):journal.final;assert.equal(report.publication_status,failDomain?'failed':'verified');assert.equal(published,1);
+  }
+});
+
+
+test('confirmation clarity: projection refuses accessors boxed scalars and out-of-range slots without diagnostic hooks',()=>{
+  let hooks=0;const getter={get stage(){hooks++;return 'answer-returned';}};
+  assert.equal(promotion.safeConfirmationDiagnostic(getter),undefined);
+  const boxed=new Number(48);boxed[Symbol.toPrimitive]=()=>{hooks++;return 48;};boxed.toJSON=()=>{hooks++;return 'synthetic-diagnostic-secret';};
+  for(const value of [boxed,NaN,Infinity,-1,4097,Symbol('synthetic-diagnostic-secret'),{},()=>{}]){
+    const d=promotion.safeConfirmationDiagnostic({stage:'answer-returned',received_length:value,elapsed_ms:value,expected_length:value,exact_match:boxed});
+    assert.equal(d.received_length,undefined);assert.equal(d.exact_match,undefined);
+    assert.doesNotMatch(JSON.stringify(d),/synthetic-diagnostic-secret/);
+  }
+  assert.equal(hooks,0);
+});
+
+test('confirmation clarity: arbitrary diagnostic thenables are not read coerced or awaited',async()=>{
+  let hooks=0;const thenable={get then(){hooks++;throw Error('synthetic-thenable-secret');},get constructor(){hooks++;throw Error('synthetic-thenable-secret');},toJSON(){hooks++;return 'synthetic-thenable-secret';}};
+  const accepted=await confirmVisibleRelease({release:sha,timeoutMs:100,input:{},output:{},onDiagnostic:()=>thenable,
+    terminalFactory:()=>({question:async()=> 'CONFIRM '+sha,close:()=>{}})});
+  assert.equal(accepted,true);assert.equal(hooks,0);
 });
