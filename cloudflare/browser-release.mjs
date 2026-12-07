@@ -2,6 +2,87 @@ import {validStatus} from './release-safety.mjs';
 
 const ORIGIN='https://vision.feichuan.ltd';
 const SHA=/^[a-f0-9]{40}$/;
+const browserCodes=new Set(['UNCLASSIFIED','BROWSER_CHALLENGE_REJECTED','BROWSER_ROOT_NOT_VERIFIED',
+  'BROWSER_STATUS_NOT_VERIFIED','BROWSER_TARGET_REJECTED','BROWSER_CHECK_TIMEOUT',
+  'BROWSER_RESPONSE_TIMEOUT','BROWSER_RESPONSE_NOT_VERIFIED','BROWSER_PAGE_SCRIPT_ERROR',
+  'BROWSER_ASSETS_NOT_VERIFIED','BROWSER_CHECK_FAILED','BROWSER_OPERATOR_REJECTED']);
+const errorTypes=new Set(['Error','TypeError','RangeError','SyntaxError','ReferenceError','URIError',
+  'EvalError','TimeoutError','AbortError','DOMException','PublishFailure','LocalReceiptError','UnknownError']);
+const networkCodes=new Set(['ERR_CONNECTION_CLOSED','ERR_CONNECTION_RESET','ERR_CONNECTION_REFUSED',
+  'ERR_CONNECTION_TIMED_OUT','ERR_TIMED_OUT','ERR_NAME_NOT_RESOLVED','ERR_INTERNET_DISCONNECTED',
+  'ERR_ABORTED','ERR_FAILED','ERR_CERT_AUTHORITY_INVALID','ERR_CERT_DATE_INVALID']);
+const stages=new Set(['target','launch','context','route','page','response-drain','navigation',
+  'root-response','dom-ready','assets','status-probe','operator-confirm','post-confirm-recheck',
+  'retry-wait','close','context-close','browser-close','complete']);
+const operatorStates=new Set(['not_reached','prompted','confirmed','rejected','input_timeout','input_failed']);
+const kinds=new Set(['progress','attempt-failure','failure','success','cleanup-error']);
+const own=(value,key)=>{
+  try {const property=Object.getOwnPropertyDescriptor(value||{},key);return property && 'value' in property?property.value:undefined;}
+  catch {return undefined;}
+};
+const count=value=>Number.isSafeInteger(value)&&value>=0&&value<=3600000;
+const textMatches=(pattern,value)=>typeof value==='string'&&pattern.test(value);
+
+// This is intentionally not an Error serializer: no raw message, stack, URL,
+// headers, body, input, environment or arbitrary properties cross the boundary.
+export function safeOriginalError(error){
+  const name=own(error,'name')??own(error,'type');
+  let type=errorTypes.has(name)?name:'UnknownError';
+  if(type==='UnknownError'){
+    try {for(const Ctor of [TypeError,RangeError,SyntaxError,ReferenceError,URIError,EvalError,Error]){
+      if(error instanceof Ctor){type=Ctor.name;break;}}}catch{}
+  }
+  const code=own(error,'code');
+  const result={type,code:browserCodes.has(code)?code:'UNCLASSIFIED',message_saved:false,stack_saved:false};
+  const message=own(error,'message');
+  if(typeof message==='string'){
+    const bounded=message.slice(0,4096),network=/\bnet::(ERR_[A-Z_]+)\b/.exec(bounded)?.[1];
+    if(networkCodes.has(network))result.network_code=network;
+    const marker=/\b(STATUS_TIMEOUT|STATUS_BYTE_LIMIT)\b/.exec(bounded)?.[1];
+    if(marker)result.status_marker=marker;
+  }
+  const networkCode=own(error,'network_code'),statusMarker=own(error,'status_marker');
+  if(networkCodes.has(networkCode))result.network_code=networkCode;
+  if(['STATUS_TIMEOUT','STATUS_BYTE_LIMIT'].includes(statusMarker))result.status_marker=statusMarker;
+  const stack=own(error,'stack');
+  const frame=typeof stack==='string'?/cloudflare[\\/]((?:promote|publish|browser-release)\.mjs):(\d{1,6}):(\d{1,6})/.exec(stack.slice(0,8192)):null;
+  const prior=own(error,'project_frame');
+  const priorFile=own(prior,'file'),priorLine=own(prior,'line'),priorColumn=own(prior,'column');
+  if(frame)result.project_frame={file:'cloudflare/'+frame[1],line:Number(frame[2]),column:Number(frame[3])};
+  else if(['cloudflare/promote.mjs','cloudflare/publish.mjs','cloudflare/browser-release.mjs'].includes(priorFile)
+    &&count(priorLine)&&count(priorColumn))result.project_frame={file:priorFile,line:priorLine,column:priorColumn};
+  return result;
+}
+
+export function safeBrowserDiagnostic(value){
+  const clean={};
+  for(const [key,allowed] of [['kind',kinds],['stage',stages],['operator_state',operatorStates]]){
+    const item=own(value,key);if(allowed.has(item))clean[key]=item;}
+  const purpose=own(value,'purpose'),release=own(value,'release'),code=own(value,'code');
+  if(['preflight','promotion','rollback'].includes(purpose))clean.purpose=purpose;
+  if(textMatches(SHA,release))clean.release=release;
+  if(browserCodes.has(code))clean.code=code;
+  for(const key of ['generation','retry_count','elapsed_ms']){const item=own(value,key);if(count(item))clean[key]=item;}
+  for(const key of ['deadline_exhausted','challenge_seen','after_confirmation','diagnostic_delivery_failed']){
+    const item=own(value,key);if(typeof item==='boolean')clean[key]=item;}
+  if(own(value,'original'))clean.original=safeOriginalError(own(value,'original'));
+  for(const key of ['first_failure','last_failure']){
+    const failure=own(value,key);
+    if(failure){clean[key]={original:safeOriginalError(own(failure,'original'))};
+      const stage=own(failure,'stage'),generation=own(failure,'generation');
+      if(stages.has(stage))clean[key].stage=stage;
+      if(count(generation))clean[key].generation=generation;}
+  }
+  const observed=own(value,'observed');
+  if(observed){
+    clean.observed={};
+    for(const key of ['root_status','status_status']){const item=own(observed,key);if(Number.isInteger(item)&&item>=100&&item<=599)clean.observed[key]=item;}
+    for(const key of ['root_release_matches','root_csp_present','root_redirected']){const item=own(observed,key);if(typeof item==='boolean')clean.observed[key]=item;}
+    for(const key of ['asset_count','asset_failures','page_error_count']){const item=own(observed,key);if(count(item))clean.observed[key]=item;}
+    for(const key of ['root_media','status_media']){const item=own(observed,key);if(['html','json','other'].includes(item))clean.observed[key]=item;}
+  }
+  return clean;
+}
 const safeEnvironment=source=>{
   const names=['PATH','Path','SystemRoot','SYSTEMROOT','WINDIR','TEMP','TMP','LOCALAPPDATA',
     'APPDATA','USERPROFILE','PROGRAMFILES','PROGRAMFILES(X86)','ProgramFiles','ProgramFiles(x86)',
@@ -16,7 +97,7 @@ function checkRoot(value,sha) {
 }
 function checkStatus(value) {
   if(value?.challenge==='challenge') fail('BROWSER_CHALLENGE_REJECTED');
-  if(value?.status!==200 || !/^application\/(?:[\w.-]+\+)?json(?:;|$)/i.test(value.media||'')
+  if(value?.status!==200 || !textMatches(/^application\/(?:[\w.-]+\+)?json(?:;|$)/i,value.media)
     || !validStatus(value.data)) fail('BROWSER_STATUS_NOT_VERIFIED');
   return {home:value.data.home,api:value.data.api,models:{face:value.data.models.face,object:value.data.models.object},
     camera:value.data.camera,checked_at:value.data.checked_at,age_ms:value.data.age_ms,stale:value.data.stale};
@@ -26,20 +107,37 @@ function checkStatus(value) {
 // overrides, retained profile, cookie access, clearance transfer or solver.
 // Only static resources and the public independent status endpoint are read.
 export function createBrowserReleaseVerifier({chromium,confirm,environment=process.env,
-  timeoutMs=90000,intervalMs=3000,now=()=>Date.now(),sleep=ms=>new Promise(r=>setTimeout(r,ms))}) {
+  timeoutMs=90000,intervalMs=3000,now=()=>Date.now(),sleep=ms=>new Promise(r=>setTimeout(r,ms)),onDiagnostic=()=>{},getOperatorState=()=>undefined}) {
   if(typeof chromium?.launch!=='function' || typeof confirm!=='function'
+    || typeof onDiagnostic!=='function' || typeof getOperatorState!=='function'
     || !Number.isFinite(timeoutMs) || timeoutMs<=0 || !Number.isFinite(intervalMs) || intervalMs<=0) throw new TypeError('Invalid browser verifier');
   return async function verify({origin,sha,purpose='promotion'}) {
-    if(origin!==ORIGIN || !SHA.test(sha||'') || !['promotion','rollback','preflight'].includes(purpose)) fail('BROWSER_TARGET_REJECTED');
+    if(origin!==ORIGIN || !textMatches(SHA,sha) || !['promotion','rollback','preflight'].includes(purpose)) fail('BROWSER_TARGET_REJECTED');
     let browser,context,page,challengeSeen=false,pageErrors=0;
     let assetChecks=[],generation=0,headerFailure=false;
     const responseChecks=new Set();
     const deadline=now()+timeoutMs;
+    const started=deadline-timeoutMs;
+    let stage='launch',retryCount=0,firstFailure=null,lastFailure=null,loopExhausted=false;
+    let operatorState='not_reached',afterConfirmation=false,diagnosticDeliveryFailed=false,observed={};
+    const diagnostic=(kind,extra={})=>safeBrowserDiagnostic({kind,stage,purpose,release:sha,generation,
+      retry_count:retryCount,elapsed_ms:Math.max(0,Math.floor(now()-started)),deadline_exhausted:now()>=deadline,
+      challenge_seen:challengeSeen,operator_state:operatorState,after_confirmation:afterConfirmation,
+      diagnostic_delivery_failed:diagnosticDeliveryFailed,observed,...extra});
+    const emit=(kind,extra={})=>{
+      try {const pending=onDiagnostic(diagnostic(kind,extra));
+        if(pending && typeof pending.then==='function'){diagnosticDeliveryFailed=true;Promise.resolve(pending).catch(()=>{});}}
+      catch {diagnosticDeliveryFailed=true;}
+    };
+    const at=value=>{stage=value;emit('progress');};
     const rootUrl=ORIGIN+'/?release_probe='+sha;
     const remaining=()=>Math.max(1,Math.min(20000,deadline-now()));
     try {
+      emit('progress');
       browser=await chromium.launch({channel:'msedge',headless:false,env:safeEnvironment(environment)});
+      at('context');
       context=await browser.newContext({serviceWorkers:'block',viewport:{width:1365,height:900}});
+      at('route');
       await context.route('**/*',async route=>{
         const request=route.request(),url=new URL(request.url());
         if(challengeSeen) {await route.abort('blockedbyclient');return;}
@@ -47,8 +145,8 @@ export function createBrowserReleaseVerifier({chromium,confirm,environment=proce
           || /^\/(api|ws)(\/|$)/.test(url.pathname)) {await route.abort('blockedbyclient');return;}
         await route.continue();
       });
-      page=await context.newPage();
-      page.on('pageerror',()=>{pageErrors++;});
+      at('page');page=await context.newPage();
+      page.on('pageerror',error=>{pageErrors++;emit('attempt-failure',{original:safeOriginalError(error)});});
       page.on('response',response=>{
         const observedGeneration=generation;
         const observation=(async()=>{
@@ -62,7 +160,7 @@ export function createBrowserReleaseVerifier({chromium,confirm,environment=proce
           const valid=response.status()===200 && !request.redirectedFrom()
             && (kind==='stylesheet'?/^text\/css(?:;|$)/i.test(type):/^(?:application|text)\/(?:javascript|ecmascript)(?:;|$)/i.test(type));
           if(observedGeneration===generation)assetChecks.push(valid);
-        })().catch(()=>{headerFailure=true;});
+        })().catch(error=>{headerFailure=true;emit('attempt-failure',{stage:'response-drain',original:safeOriginalError(error)});});
         responseChecks.add(observation);
         observation.then(()=>responseChecks.delete(observation));
       });
@@ -79,26 +177,36 @@ export function createBrowserReleaseVerifier({chromium,confirm,environment=proce
       }
       async function inspect() {
         if(now()>=deadline) fail('BROWSER_CHECK_TIMEOUT');
+        at('response-drain');
         await drainResponses();
         generation++;assetChecks=[];
+        at('navigation');
         const response=await page.goto(rootUrl,{waitUntil:'commit',timeout:remaining()});
         if(!response) fail('BROWSER_ROOT_NOT_VERIFIED');
+        at('root-response');
         const mitigation=await response.headerValue('cf-mitigated');
         if(mitigation==='challenge') challengeSeen=true;
-        checkRoot({status:response.status(),media:(await response.headerValue('content-type')||'').split(';')[0].trim().toLowerCase(),
+        const rootResponse={status:response.status(),media:(await response.headerValue('content-type')||'').split(';')[0].trim().toLowerCase(),
           release:await response.headerValue('x-class-release'),csp:Boolean((await response.headerValue('content-security-policy'))?.trim()),
-          challenge:mitigation,url:response.url(),redirected:Boolean(response.request().redirectedFrom())},sha);
+          challenge:mitigation,url:response.url(),redirected:Boolean(response.request().redirectedFrom())};
+        observed={root_status:rootResponse.status,root_media:rootResponse.media==='text/html'?'html':'other',
+          root_release_matches:rootResponse.release===sha,root_csp_present:rootResponse.csp,root_redirected:rootResponse.redirected};
+        checkRoot(rootResponse,sha);
         if(challengeSeen) fail('BROWSER_CHALLENGE_REJECTED');
+        at('dom-ready');
         await page.waitForFunction(()=>{const app=document.querySelector('#app');return Boolean(app?.__vue_app__ && app.innerText?.trim().length>15
           && document.querySelector('script[type=module][src]') && [...document.querySelectorAll('link[rel=stylesheet]')].length>0
           && [...document.querySelectorAll('link[rel=stylesheet]')].every(link=>Boolean(link.sheet)));},
           null,{timeout:remaining()});
         if(pageErrors) fail('BROWSER_PAGE_SCRIPT_ERROR');
+        at('response-drain');
         await drainResponses();
+        at('assets');
         const loaded=assetChecks;
+        observed={...observed,asset_count:loaded.length,asset_failures:loaded.filter(value=>value!==true).length,page_error_count:pageErrors};
         if(challengeSeen)fail('BROWSER_CHALLENGE_REJECTED');
         if(loaded.length<2 || loaded.some(success=>success!==true))fail('BROWSER_ASSETS_NOT_VERIFIED');
-        const value=await page.evaluate(async statusUrl=>{
+        at('status-probe');const value=await page.evaluate(async statusUrl=>{
           const controller=new AbortController();
           let reader,timer;
           const task=(async()=>{
@@ -125,40 +233,65 @@ export function createBrowserReleaseVerifier({chromium,confirm,environment=proce
             try { Promise.resolve(reader?.cancel()).catch(()=>{}); } catch {}
           }
         },ORIGIN+'/_service/status');
+        observed={...observed,status_status:value?.status,status_media:textMatches(/^application\/(?:[\w.-]+\+)?json(?:;|$)/i,value?.media)?'json':'other'};
+        at('response-drain');
         await drainResponses();
+        at('status-probe');
         return checkStatus(value);
       }
       let health,last='BROWSER_CHECK_TIMEOUT';
       while(now()<deadline) {
         try {health=await inspect();break;}
         catch(error) {
+          const item={stage,generation,original:safeOriginalError(error)};
+          firstFailure??=item;lastFailure=item;retryCount++;
+          emit('attempt-failure',{original:item.original});
           if(error?.code==='BROWSER_CHALLENGE_REJECTED' || challengeSeen) fail('BROWSER_CHALLENGE_REJECTED');
           last=error?.code||'BROWSER_CHECK_FAILED';
+          at('retry-wait');
           await sleep(Math.min(intervalMs,Math.max(0,deadline-now())));
         }
       }
-      if(!health) fail(last);
+      if(!health){loopExhausted=true;fail(last);}
       if(purpose==='promotion') {
         // Only a trusted local interactive operator can approve this visible
         // page. This is a human confirmation, not browser attestation.
         const reviewBudget=Math.min(60000,deadline-now()-10000);
         if(reviewBudget<=0) fail('BROWSER_CHECK_TIMEOUT');
-        if(await confirm({release:sha,origin:ORIGIN,health,timeoutMs:reviewBudget})!==true) fail('BROWSER_OPERATOR_REJECTED');
+        at('operator-confirm');operatorState='prompted';emit('progress');
+        let accepted;
+        try {accepted=await confirm({release:sha,origin:ORIGIN,health,timeoutMs:reviewBudget});}
+        catch(error){
+          // Only the trusted local helper observes its actual input signal.
+          // An AbortError name or elapsed total budget is not that evidence.
+          let actual;try{actual=getOperatorState();}catch{diagnosticDeliveryFailed=true;}
+          operatorState=actual==='input_timeout'?'input_timeout':'input_failed';throw error;
+        }
+        if(accepted!==true){operatorState='rejected';fail('BROWSER_OPERATOR_REJECTED');}
+        operatorState='confirmed';afterConfirmation=true;emit('progress');
         // Human review must not bless data captured before a long prompt.
+        at('post-confirm-recheck');
         health=await inspect();
       }
       const result={verified:true,release:sha,...health,verification_method:'visible-edge-browser',
         operator_confirmed:purpose==='promotion',confirmed_at:new Date(now()).toISOString()};
       await drainResponses();
+      at('close');
       await context.close();context=null;
       await drainResponses();
+      at('complete');emit('success');
+      result.diagnostic_delivery_failed=diagnosticDeliveryFailed;
       return result;
     } catch(error) {
-      const code=/^BROWSER_[A-Z_]+$/.test(error?.code||'')?error.code:'BROWSER_CHECK_FAILED';
-      const safe=new Error(code);safe.code=code;throw safe;
+      const code=browserCodes.has(error?.code)&&error.code!=='UNCLASSIFIED'?error.code:'BROWSER_CHECK_FAILED';
+      const detail=diagnostic('failure',{stage:loopExhausted&&lastFailure?lastFailure.stage:stage,
+        code,original:safeOriginalError(error),first_failure:firstFailure,last_failure:lastFailure});
+      emit('failure',detail);
+      detail.diagnostic_delivery_failed=diagnosticDeliveryFailed;
+      const safe=new Error(code);safe.code=code;safe.browserDiagnostic=detail;throw safe;
     } finally {
-      try {await context?.close();} catch {}
-      try {await browser?.close();} catch {}
+      try {await context?.close();} catch(error){emit('cleanup-error',{stage:'context-close',original:safeOriginalError(error)});}
+      try {await browser?.close();} catch(error){emit('cleanup-error',{stage:'browser-close',original:safeOriginalError(error)});}
     }
   };
 }

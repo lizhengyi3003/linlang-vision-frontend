@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import {resolve, join} from 'node:path';
 import {readFileSync} from 'node:fs';
 import {runInNewContext} from 'node:vm';
-import {publishFrontend} from './publish.mjs';
+import {publishFrontend,safeCause,safePublishReport} from './publish.mjs';
+import {promoteLocal,promotionResultFor} from './promote.mjs';
 import {distTreeHash} from './artifact-files.mjs';
 
 const realFetch = globalThis.fetch;
@@ -91,6 +92,7 @@ function fixture(options = {}) {
     const p = target.pathname.slice(prefix.length), script = '/workers/scripts/class-vision-edge';
     state.events.push(`${method} ${p}`);
     if (p === script+'/deployments' && method === 'GET') {
+      if(options.failFinalRestoreRead&&state.deploymentPosts.length>1&&state.health.includes(oldSha))throw new Error('synthetic-final-native-secret');
       if (options.interveneBeforePublish && state.uploaded && !state.deploymentPosts.length) state.active = structuredClone(other);
       if (options.stalePublishRead && state.deploymentPosts.length === 1 && !state.stalePublishObserved) {
         state.stalePublishObserved = true;
@@ -388,4 +390,142 @@ test('expected release marker activation is not mistaken for unrelated settings 
   const prepared=await fixture({settingsFollowActive:true}).run({operation:'prepare'});
   const f=fixture({settingsFollowActive:true});const report=await f.run({operation:'promote',candidate:prepared});
   assert.equal(report.status,'verified');assert.equal(f.state.active.id,ids.published);
+});
+
+async function controllerRun(f,{failAt,failHealth=false,failObserver=false,failFinalize=false}={}){
+  const prepared=await fixture().run({operation:'prepare'}),records=[];
+  const journal={receipt:'synthetic-private-receipt',snapshot:async value=>{
+    if(value.phase===failAt)throw new Error('synthetic-secret-receipt');records.push(value);},
+    observe:value=>{if(failObserver)throw new Error('synthetic-secret-observer');records.push(value);},
+    finalize:async value=>{if(failFinalize)throw new Error('synthetic-secret-finalizer');return {complete:true,summary_persisted:true};}};
+  const result=promoteLocal({env:{},input:{isTTY:true},output:{isTTY:true,write:()=>{}},
+    journalFactory:async()=>journal,load:async()=>({candidate:prepared,provenance:{artifact_digest:'sha256:'+'0'.repeat(64)}}),
+    checkCheckout:()=>{},loadChromium:async()=>({launch(){throw new Error('REAL_BROWSER_FORBIDDEN');}}),
+    publisher:options=>f.run({...options,env:f.env,releaseCheck:async({sha:requested,purpose})=>{
+      if(purpose==='promotion'&&failHealth){const error=new Error('synthetic-secret-browser');error.code='BROWSER_PAGE_SCRIPT_ERROR';
+        error.browserDiagnostic={kind:'failure',stage:'dom-ready',code:error.code,operator_state:'not_reached',deadline_exhausted:false};throw error;}
+      return {verified:true,release:requested,verification_method:'visible-edge-browser',operator_confirmed:purpose==='promotion'};}})});
+  return {result:await result,records};
+}
+
+test('critical activation receipt failure has zero native deployment POSTs',async()=>{
+  const f=fixture();await assert.rejects(controllerRun(f,{failAt:'activation-attempt'}),error=>{
+    const report=promotionResultFor(error);assert.equal(report.publication_status,'not-attempted');
+    assert.equal(report.result.rollback.status,'not-attempted');assert.equal(report.autoRetryAllowed,false);return true;});
+  assert.deepEqual(f.state.deploymentPosts,[]);assert.equal(f.state.active.id,ids.before);
+});
+
+test('post-activation receipt failure plus verified publication never appends a rollback POST',async()=>{
+  for(const options of [{failAt:'native-active'},{failFinalize:true}]){
+    const f=fixture();await assert.rejects(controllerRun(f,options),error=>{
+      assert.equal(error.code,'LOCAL_PUBLISHED_EVIDENCE_INCOMPLETE');assert.equal(error.report.outcome,'published-evidence-incomplete');
+      assert.equal(error.report.result.deployment_id,ids.published);assert.equal(error.report.publication_status,'verified');
+      assert.equal(error.report.autoRetryAllowed,false);return true;});
+    assert.equal(f.state.deploymentPosts.length,1);assert.deepEqual(f.state.deploymentPosts.map(v=>v.versions),[[{version_id:ids.next,percentage:100}]]);
+    assert.equal(f.state.active.id,ids.published);
+  }
+});
+
+test('the same receipt failure with genuine browser failure preserves exactly activation then owned restore',async()=>{
+  const f=fixture();await assert.rejects(controllerRun(f,{failAt:'native-active',failHealth:true,failObserver:true}),error=>{
+    const value=promotionResultFor(error);assert.equal(value.primary.code,'PUBLISH_OR_VERIFICATION_FAILED');
+    assert.equal(value.result.cause.code,'BROWSER_PAGE_SCRIPT_ERROR');assert.equal(value.result.cause.browser.stage,'dom-ready');
+    assert.equal(value.result.rollback.status,'verified');assert.equal(value.result.rollback.native_status,'restored');
+    assert.equal(value.result.rollback.browser_status,'verified');assert.equal(value.autoRetryAllowed,false);
+    assert.doesNotMatch(JSON.stringify(value),/synthetic-secret/);return true;
+  });
+  assert.deepEqual(f.state.deploymentPosts.map(v=>v.versions),[[{version_id:ids.next,percentage:100}],f.before.versions]);
+  assert.equal(f.state.active.id,ids.restored);
+});
+
+test('receipt failure cannot relax native ownership when another deployment has taken over',async()=>{
+  const f=fixture({redeploySameVersionOnHealth:true});
+  const prepared=await fixture().run({operation:'prepare'});
+  await assert.rejects(f.run({operation:'promote',candidate:prepared,onSnapshot:async()=>{},
+    onDiagnostic:()=>{throw new Error('synthetic-secret');},releaseCheck:async({sha:requested,purpose})=>{
+      if(purpose==='promotion'){f.state.active={...f.state.active,id:ids.intervening};throw new Error('synthetic-secret');}
+      return {verified:true,release:requested};}}),error=>{
+    assert.equal(error.report.rollback.status,'skipped-not-owner');assert.equal(error.report.diagnostic_delivery_failed,true);return true;});
+  assert.equal(f.state.deploymentPosts.length,1);assert.equal(f.state.active.id,ids.intervening);
+});
+
+test('multi-release recovery preserves each safe browser result separately from native restoration',async()=>{
+  const f=fixture({split:true});const primary=new TypeError('primary-secret');primary.code='BROWSER_PAGE_SCRIPT_ERROR';
+  await assert.rejects(f.run({releaseCheck:async({sha:requested})=>{
+    if(requested===sha)throw primary;
+    if(requested===oldSha2){const error=new Error('rollback-secret');error.code='BROWSER_CHALLENGE_REJECTED';throw error;}
+    return {verified:true,release:requested};}}),error=>{
+    const safe=safePublishReport(error.report);assert.equal(safe.cause.code,'BROWSER_PAGE_SCRIPT_ERROR');assert.equal(safe.cause.type,'TypeError');
+    assert.equal(safe.rollback.native_status,'restored');assert.equal(safe.rollback.browser_status,'failed');
+    assert.deepEqual(safe.rollback.browser_results,[{release:oldSha,status:'verified'},
+      {release:oldSha2,status:'failed',cause:{code:'BROWSER_CHALLENGE_REJECTED',type:'Error'}}]);
+    assert.doesNotMatch(JSON.stringify(safe),/primary-secret|rollback-secret/);return true;});
+  assert.equal(f.state.deploymentPosts.length,2);
+});
+
+test('safe report and original cause formatters cannot serialize arbitrary error reports or fake codes',()=>{
+  const error=new TypeError('query header body env synthetic-secret');error.code='synthetic-secret';
+  error.apiDiagnostic={method:'GET',path:'/workers/scripts/class-vision-edge/settings?token=synthetic-secret',httpStatus:403};
+  error.report={headers:'synthetic-secret'};
+  const safe=safePublishReport({status:'failed',release:sha,cause:error,headers:'synthetic-secret',body:'synthetic-secret',
+    rollback:{status:'failed',cause:error,report:error.report},get public_health(){throw new Error('getter');}});
+  assert.equal(safeCause(error).code,'UNCLASSIFIED');assert.equal(safe.cause.type,'TypeError');
+  assert.doesNotMatch(JSON.stringify(safe),/synthetic-secret|\?token|headers|body|env/);
+});
+
+test('P2-2 allowed-looking report fields cannot retain boxed values or invoke conversion/serialization hooks',()=>{
+  let hooks=0;const boxed=value=>{const object=new String(value);object.toJSON=()=>{hooks++;return {token:'synthetic-report-secret'};};return object;};
+  const hostile={get [Symbol.toPrimitive](){hooks++;throw new Error('synthetic-coercion-secret');}};
+  for(const make of [boxed,()=>hostile,()=>Symbol('synthetic-symbol-secret')]){
+    assert.doesNotThrow(()=>{
+      const value=safePublishReport({release:make(sha),version_id:make(ids.next),deployment_id:make(ids.published),
+        previous:{deployment_id:make(ids.before),versions:[{version_id:make(ids.old),percentage:100}],releases:[{version_id:make(ids.old),release:make(oldSha)}]},
+        cause:{native:{expected_deployment_id:make(ids.before)},api:{method:'GET',path:make('/workers/scripts/class-vision-edge/settings')}},
+        rollback:{deployment_id:make(ids.restored),browser_results:[{release:make(oldSha),status:'verified'}]},public_health:{release:make(sha)}});
+      assert.equal(value.release,undefined);assert.equal(value.version_id,undefined);assert.doesNotMatch(JSON.stringify(value),/synthetic-/);
+    });
+  }assert.equal(hooks,0);
+});
+
+test('P2-3 all restored browsers remain verified when the final native ownership check detects takeover',async()=>{
+  const f=fixture({split:true,failNewHealth:true,interveneDuringRecovery:true});
+  await assert.rejects(f.run(),error=>{
+    assert.equal(error.report.rollback.status,'failed');assert.equal(error.report.rollback.stage,'recheck-native');
+    assert.equal(error.report.rollback.cause.code,'RESTORE_SUPERSEDED');assert.equal(error.report.rollback.browser_status,'verified');
+    assert.equal(error.report.rollback.native_recheck_status,'failed');assert.equal(error.report.rollback.native_status,'restored');
+    assert.ok(error.report.rollback.browser_results.every(v=>v.status==='verified'));return true;});
+  assert.equal(f.state.deploymentPosts.length,2);assert.equal(f.state.active.id,ids.intervening);
+  assert.deepEqual(f.state.deploymentPosts.map(v=>v.versions),[[{version_id:ids.next,percentage:100}],f.before.versions]);
+});
+
+test('P2-3 all restored browsers remain verified when the last native GET fails',async()=>{
+  const f=fixture({split:true,failNewHealth:true,failFinalRestoreRead:true});
+  await assert.rejects(f.run(),error=>{
+    assert.equal(error.report.rollback.status,'failed');assert.equal(error.report.rollback.stage,'recheck-native');
+    assert.equal(error.report.rollback.cause.code,'CLOUDFLARE_REQUEST_FAILED');assert.equal(error.report.rollback.browser_status,'verified');
+    assert.equal(error.report.rollback.native_recheck_status,'failed');assert.equal(error.report.rollback.native_status,'restored');
+    assert.ok(error.report.rollback.browser_results.every(v=>v.status==='verified'));return true;});
+  assert.equal(f.state.deploymentPosts.length,2);
+  assert.deepEqual(f.state.deploymentPosts.map(v=>v.versions),[[{version_id:ids.next,percentage:100}],f.before.versions]);
+});
+
+test('P2-2 report array overrides, accessors and nested toJSON hooks remain unused',()=>{
+  let hooks=0;const versions=[{version_id:ids.old,percentage:100}],codes=[10000];
+  for(const input of [versions,codes]){
+    Object.defineProperty(input,Symbol.iterator,{get(){hooks++;throw new Error('synthetic-iterator-secret');}});
+    input.slice=()=>{hooks++;throw new Error('synthetic-slice-secret');};input.toJSON=()=>{hooks++;return 'synthetic-json-secret';};
+  }
+  const safe=safePublishReport({previous:{versions},cause:{api:{method:'GET',path:'/workers/scripts/class-vision-edge/settings',error_codes:codes}}});
+  assert.equal(hooks,0);assert.deepEqual(safe.previous.versions,[{version_id:ids.old,percentage:100}]);
+  assert.deepEqual(safe.cause.api.error_codes,[10000]);assert.doesNotMatch(JSON.stringify(safe),/synthetic-/);
+});
+
+test('P2-2 malformed configuration primitives are rejected before conversion hooks or native reads',async()=>{
+  let hooks=0;const hostile={get [Symbol.toPrimitive](){hooks++;throw new Error('synthetic-configuration-secret');},
+    get trim(){hooks++;throw new Error('synthetic-trim-secret');}};
+  for(const key of ['CLOUDFLARE_API_TOKEN','GH_TOKEN','CLOUDFLARE_ACCOUNT_ID','RELEASE_SHA',
+    'SOURCE_DIST_ARTIFACT_ID','GITHUB_RUN_ATTEMPT','SOURCE_DIST_ARTIFACT_DIGEST']){
+    const f=fixture({env:{[key]:hostile}});await assert.rejects(f.run({operation:'prepare'}));
+    assert.equal(f.state.cfCalls,0);assert.equal(f.state.mainChecks,0);
+  }assert.equal(hooks,0);
 });
