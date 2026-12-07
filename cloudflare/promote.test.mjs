@@ -28,6 +28,12 @@ test('imported promoteLocal durably finalizes a loader failure without losing th
 });
 
 const sha='a'.repeat(40),version='33333333-3333-4333-8333-333333333333',deployment='66666666-6666-4666-8666-666666666666';
+test('15-minute confirmation: safe diagnostics retain eleven-minute waits and cap at fifteen minutes',()=>{
+  const answer=promotion.confirmationAnswerDiagnostic('CONFIRM '+sha,sha,11*60000);
+  assert.equal(answer.elapsed_ms,11*60000);assert.equal(answer.input_type,'string');assert.equal(answer.received_length,48);
+  assert.equal(promotion.safeConfirmationDiagnostic(answer).elapsed_ms,11*60000);
+  assert.equal(promotion.confirmationAnswerDiagnostic('',sha,1e9).elapsed_ms,15*60000);
+});
 const sid='S-1-5-21-111-222-333-1001';
 const goodAcl=()=>({sid,owner:sid,access:[{sid,allow:true,rights:0x1f01ff,applies:true},{sid:'S-1-5-18',allow:true,rights:0x1f01ff,applies:true}]});
 function memoryFs({fault=()=>{},shortWrite=false}={}){
@@ -447,7 +453,7 @@ test('confirmation clarity: full command occupies its own line and the prompt ex
 test('confirmation clarity: initialization and question return markers are distinct from physical display or human timing',async()=>{
   const events=[];let releaseAnswer;
   const pending=confirmVisibleRelease({release:sha,timeoutMs:200,input:{},output:{},observe:state=>events.push('state:'+state),
-    onDiagnostic:d=>{events.push(d.stage);assert.ok(Number.isInteger(d.elapsed_ms)&&d.elapsed_ms>=0&&d.elapsed_ms<=90000);assert.equal(d.displayed,undefined);assert.equal(d.user_saw,undefined);},
+    onDiagnostic:d=>{events.push(d.stage);assert.ok(Number.isInteger(d.elapsed_ms)&&d.elapsed_ms>=0&&d.elapsed_ms<=15*60000);assert.equal(d.displayed,undefined);assert.equal(d.user_saw,undefined);},
     terminalFactory:()=>{events.push('factory');return {question:()=>{events.push('question-call');return new Promise(resolve=>{releaseAnswer=resolve;});},close:()=>events.push('close')};}});
   events.push('caller-return');releaseAnswer('NO');assert.equal(await pending,false);
   assert.deepEqual(events,['state:prompted','interface-initializing','factory','question-call','question-initialized','caller-return','answer-returned','state:rejected','close']);
@@ -485,7 +491,7 @@ test('confirmation clarity: answer classification checks primitive types before 
 test('confirmation clarity: string scan and lengths are bounded and unscanned false flags are not invented',()=>{
   const d=promotion.confirmationAnswerDiagnostic('x'.repeat(5000)+'\u03a9 ',sha,1e9);
   assert.equal(d.received_length,4096);assert.equal(d.length_capped,true);assert.equal(d.scan_complete,false);
-  assert.equal(d.non_ascii,undefined);assert.equal(d.control,undefined);assert.equal(d.outer_whitespace,true);assert.equal(d.elapsed_ms,90000);
+  assert.equal(d.non_ascii,undefined);assert.equal(d.control,undefined);assert.equal(d.outer_whitespace,true);assert.equal(d.elapsed_ms,15*60000);
   const observed=promotion.confirmationAnswerDiagnostic('\t\u03a9'+ 'x'.repeat(5000),sha,2);
   assert.equal(observed.control,true);assert.equal(observed.non_ascii,true);assert.equal(observed.scan_complete,false);
   assert.ok(Buffer.byteLength(JSON.stringify(d))<512);
