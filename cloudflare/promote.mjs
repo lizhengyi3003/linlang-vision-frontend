@@ -4,7 +4,7 @@ import {stdin,stdout} from 'node:process';
 import {execFileSync} from 'node:child_process';
 import * as fs from 'node:fs/promises';
 import {constants,lstatSync,realpathSync} from 'node:fs';
-import {dirname,join,resolve,win32} from 'node:path';
+import {dirname,join,resolve,win32,isAbsolute,parse} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {homedir} from 'node:os';
 import {randomUUID} from 'node:crypto';
@@ -127,8 +127,25 @@ export async function verifyPrivateReceiptPath(path,{io=fs,platform=process.plat
   }else throw problem('LOCAL_RECEIPT_ACL_UNVERIFIABLE');
   return true;
 }
+function selectReceiptBase(env){
+  const key='CLASS_RELEASE_RECEIPT_BASE';let present,descriptor;
+  try{present=Reflect.has(env,key);descriptor=Object.getOwnPropertyDescriptor(env,key);}
+  catch{throw problem('LOCAL_RECEIPT_PATH_UNTRUSTED');}
+  // Preserve the original default only when the setting is genuinely absent.
+  // An inherited/accessor/undefined/invalid explicit setting never falls back.
+  if(!present)return resolve(env.LOCALAPPDATA||join(homedir(),'.local','share'));
+  const value=descriptor&&'value'in descriptor?descriptor.value:undefined;
+  if(typeof value!=='string'||!value.length||value.length>32767||/[\x00-\x1f\x7f]/.test(value))throw problem('LOCAL_RECEIPT_PATH_UNTRUSTED');
+  if(process.platform==='win32'&&(!/^[a-z]:[\\/]/i.test(value)||/[<>:"|?*]/.test(value.slice(2))||/[. ](?:[\\/]|$)/.test(value)))
+    throw problem('LOCAL_RECEIPT_PATH_UNTRUSTED');
+  const supplied=process.platform==='win32'?value.replaceAll('/','\\'):value;
+  if(!isAbsolute(supplied))throw problem('LOCAL_RECEIPT_PATH_UNTRUSTED');
+  const canonical=resolve(supplied);
+  if(canonical!==supplied||canonical===parse(canonical).root)throw problem('LOCAL_RECEIPT_PATH_UNTRUSTED');
+  return canonical;
+}
 export async function createLocalJournal({env=process.env,io=fs,platform=process.platform,acl=readWindowsAcl,uid=process.getuid?.()}={}){
-  const base=resolve(env.LOCALAPPDATA||join(homedir(),'.local','share'));
+  const base=selectReceiptBase(env);
   const options={io,platform,acl,uid};let directory=base,lock,handle,receipt,summary,lockPath;
   try{
     // Check existing ancestors before creating descendants: recursive mkdir can

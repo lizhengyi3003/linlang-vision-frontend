@@ -71,6 +71,18 @@ prepare-only 是受信 main 代码约束，不是 Cloudflare 权限隔离。现�
 
 普通 Windows 路径为 LOCALAPPDATA/ClassVision/release-control。回执只含版本、SHA、摘要和状态，不保存登录密码、API key、Cookie、HTML 或响应体。遇遗留 lock 先检查是否还有发布进程，不自动超时抢锁。
 
+### 日志专用的受信根
+
+正常本机发布进程可显式设置 `CLASS_RELEASE_RECEIPT_BASE`，使回执路径为该根下的 `ClassVision/release-control`。此变量仅供 `createLocalJournal` 选择已有受信根，不修改 `LOCALAPPDATA`、凭据装载路径或 Edge 的正常环境；它不在浏览器环境 allowlist 中。不要用改写 `LOCALAPPDATA` 的方式选择本项目日志目录。
+
+未提供这个变量时，原 `LOCALAPPDATA`／用户默认路径行为保持不变。显式提供时必须是自有数据属性中的非空基本字符串；getter、继承属性、boxed String、Symbol、undefined、控制字符或超长值均拒绝，不隐式转换、不执行钩子、不静默退回默认根。只接受本机绝对规范路径，拒绝相对路径、根目录、dot/dotdot、重复或末尾分隔。Windows 允许将 `/` 规范为 `\`，其余必须已是规范 drive-rooted 路径；拒绝 UNC、device namespace、ADS／非法字符和结尾空格或点。
+
+这个设置不是安全门跳过标志。根必须已经存在，全部祖先 canonical 且无 link/junction，实际 owner/DACL、exclusive 锁、字节预算、短写处理、sync/close/summary 等规则完全沿用。控制器不会创建受信根或自动修 ACL；无效或不合格根在任何候选读取、浏览器或 publisher 启动前停止。根合格后只按原流程建立 `ClassVision/release-control`，并再次实检子目录和文件。目录创建／DACL 设置与实际发布分别取得授权。
+
+操作员可使用自己用户目录下单独批准的 `.class-vision-release`，但实际变量值必须是已经展开的绝对路径。具体本机路径、用户同意及原 helper 的真实 DACL 回读留在本机协调收据，不把某台机器的路径当作通用部署事实。空根目录权限通过不代表新源码 journal 写入、Edge/TTY 或生产切流已验。源码须先独立 review＋当前 head CI；一对真实私有 journal/summary 能力 smoke 也须在此之后使用固定已审源码的正常函数执行。测试夹具不是该能力证明。
+
+日志配置源码变更仍属于 controller 变更：普通合入后使用新 main 的成功 CI 和正常 prepare-only 产生全新 inactive 候选，不把新控制器配给旧 ca2/23718 候选，不复用旧 CONFIRM。实际 Edge、人工确认及切流仍需独立的新用户窗口。
+
 ## 持久失败回执与退出契约
 
 `promoteLocal()` 的 import 调用和 CLI 使用同一生命周期。在读取候选、核工作树或加载浏览器模块之前，先建立私有日志及串行锁并同步初始记录；候选读取失败也走失败记录和关闭流程。返回/抛错前同步日志，关闭文件并尝试写入独立的 `.jsonl.result.json` 摘要。不能把控制台最后一行当成唯一证据。
