@@ -50,6 +50,7 @@ const visible = computed(() => navigation.filter(item => item.grades.some(can)))
 const current = computed(() => visible.value.find(item => item.id === page.value) ?? visible.value[0])
 const authLabel = computed(() => connection.locked ? '本机已锁定' : connection.revalidating ? '正在重新核验会话权限' : connection.auth === 'forbidden' ? '账号访问被拒绝' : connection.auth === 'unknown' ? '登录状态尚未确认' : '')
 function can(key: string) { return user.value?.permissions.includes(key) ?? false }
+const canManageDictionaries = computed(() => can('subjects.read') && can('subjects.write') && can('accounts.manage'))
 function navigate(target: string) { location.hash = target; page.value = target; if (!businessReady.value) void probeStatus() }
 function onHash() { page.value = location.hash.slice(1) }
 function validCounts(value: unknown): value is Counts {
@@ -292,7 +293,7 @@ onBeforeUnmount(() => {
         <Dashboard :key="'dashboard:' + identityVersion" :live-fresh="realtimeFresh" v-if="current?.id === 'dashboard'" :camera="camera" :counts="can('alerts.read') ? counts : null"
           :can-publish="can('camera.publish')" :can-enroll="can('subjects.read') && can('subjects.write')"
           :control="control" @open-alerts="navigate('alerts')" />
-        <Records :key="'records:' + identityVersion" v-else-if="current?.id === 'records'" :editable="can('subjects.write')" />
+        <Records :key="'records:' + identityVersion" v-else-if="current?.id === 'records'" :editable="can('subjects.write')" :can-manage-dictionaries="canManageDictionaries" />
         <Alerts :key="'alerts:' + identityVersion + ':' + connection.refreshVersion" v-else-if="current?.id === 'alerts' && countsReady" :counts="counts" :can-review="can('alerts.review')" />
         <div v-else-if="current?.id === 'alerts'" class="card empty" role="status">告警汇总尚未加载或暂不可用，正在核对状态。</div>
         <Assistant :key="'assistant:' + identityVersion" v-else-if="current?.id === 'assistant'" :can-attach="can('subjects.read')"

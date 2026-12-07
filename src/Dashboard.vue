@@ -8,6 +8,8 @@ import { api as baseApi, apiBlob, businessReady, connection, ensureAvailable, er
 import type { ApiOptions } from './api'
 import type { Alert, Camera, Counts, RecognitionMode } from './api'
 import type { CameraControl } from './camera'
+import { newSubjectDraft, subjectPayload, usePersonnelDictionaries } from './personnel'
+import SubjectFields from './SubjectFields.vue'
 
 interface RecordOption { id: string; code: string; label: string; mode: RecognitionMode }
 const props = defineProps<{ camera: Camera | null; counts: Counts | null; canPublish: boolean; canEnroll: boolean; control: CameraControl; liveFresh: boolean }>()
@@ -46,7 +48,8 @@ const enrollMessage = ref('')
 const enrollMode = ref<'existing' | 'new'>('existing')
 const enrollRecords = ref<RecordOption[]>([])
 const selectedRecord = ref('')
-const newRecord = ref({ code: '', label: '', notes: '', mode: 'face' as RecognitionMode })
+const newRecord = ref(newSubjectDraft())
+const dictionaries = usePersonnelDictionaries(() => props.canEnroll && enrollOpen.value && enrollMode.value === 'new')
 const activeMode = computed(() => props.camera?.mode ?? 'face')
 const detections = computed(() => previewCamera.value?.detections ?? previewCamera.value?.faces ?? [])
 const online = computed(() => businessReady.value && props.liveFresh && props.camera?.state === 'online')
@@ -147,7 +150,7 @@ async function openLiveAdd() {
   enrollError.value = ''
   enrollMessage.value = ''
   enrollOpen.value = true
-  newRecord.value.mode = activeMode.value
+  newRecord.value = newSubjectDraft(undefined, activeMode.value)
   enrollMode.value = 'existing'
   try {
     enrollRecords.value = await api<RecordOption[]>('/api/subjects')
@@ -173,10 +176,11 @@ async function saveLiveAdd() {
   enrollMessage.value = ''
   let created: RecordOption | null = null
   try {
+    const payload = enrollMode.value === 'new' ? subjectPayload(newRecord.value, false, dictionaries.ready.value) : null
     const file = await currentFrame()
     let recordId = selectedRecord.value
     if (enrollMode.value === 'new') {
-      created = await api<RecordOption>('/api/subjects', json('POST', newRecord.value))
+      created = await api<RecordOption>('/api/subjects', json('POST', payload!))
       recordId = created.id
     }
     if (!recordId) throw new Error('请先选择识别档案')
@@ -359,22 +363,17 @@ onBeforeUnmount(() => { scope.cancel(); historyGeneration += 1; historyControlle
         <label v-if="enrollMode === 'existing'">目标档案
           <select v-model="selectedRecord" :disabled="enrollBusy || !enrollRecords.length" required>
             <option value="" disabled>请选择档案</option>
-            <option v-for="row in enrollRecords" :key="row.id" :value="row.id">{{ row.code }} · {{ row.label }}（{{ modeLabels[row.mode] }}）</option>
+            <option v-for="row in enrollRecords" :key="row.id" :value="row.id">{{ row.label }} · {{ row.code }}（{{ modeLabels[row.mode] }}）</option>
           </select>
         </label>
         <template v-else>
-          <label>档案编号<input v-model.trim="newRecord.code" required maxlength="32" pattern="[A-Za-z0-9][A-Za-z0-9_\-]*" placeholder="例如 DEMO-01" :disabled="enrollBusy" /></label>
-          <label>别名<input v-model.trim="newRecord.label" required maxlength="80" :disabled="enrollBusy" /></label>
-          <label>识别模式<select v-model="newRecord.mode" :disabled="enrollBusy">
-            <option value="face">人脸识别</option><option value="object">物体识别</option>
-          </select></label>
-          <label>备注<textarea v-model="newRecord.notes" rows="2" maxlength="2000" :disabled="enrollBusy" /></label>
+          <SubjectFields v-model="newRecord" :creating="true" :show-enabled="false" :dictionaries="dictionaries.data.value" :dictionaries-ready="dictionaries.ready.value" :dictionary-error="dictionaries.error.value" :loading="dictionaries.loading.value" :disabled="enrollBusy" @retry="dictionaries.load(true)" />
         </template>
         <p class="feedback">点击确认时会采集一张当前画面，并作为参考图片保存。</p>
         <p v-if="enrollError" class="feedback error" role="alert">{{ enrollError }}</p>
         <div class="actions">
           <button class="button" type="button" :disabled="enrollBusy" @click="enrollOpen = false">取消</button>
-          <button class="button primary" type="submit" :disabled="enrollBusy || !online || (enrollMode === 'existing' && !enrollRecords.length)">
+          <button class="button primary" type="submit" :disabled="enrollBusy || !online || (enrollMode === 'existing' && !enrollRecords.length) || (enrollMode === 'new' && newRecord.mode === 'face' && !dictionaries.ready.value)">
             <Plus :size="16" />{{ enrollBusy ? '正在保存…' : '采集并添加' }}
           </button>
         </div>
