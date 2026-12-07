@@ -39,6 +39,8 @@ jobs:
         run: npm ci
       - name: Test offline and recovery behavior
         run: node --test tests/offline.test.mjs
+      - name: Test home components and route contract
+        run: node --test tests/home-contract.test.mjs
       - name: Test gateway and native release safety
         run: node --test cloudflare/*.test.mjs
       - name: Typecheck and build
