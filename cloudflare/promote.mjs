@@ -11,7 +11,7 @@ import {randomUUID} from 'node:crypto';
 import {performance} from 'node:perf_hooks';
 import {types as utilTypes} from 'node:util';
 import {loadCandidateFromRun,REPOSITORY} from './candidate.mjs';
-import {createBrowserReleaseVerifier,safeBrowserDiagnostic} from './browser-release.mjs';
+import {createBrowserReleaseVerifier,safeBrowserDiagnostic,OPERATOR_CONFIRMATION_TIMEOUT_MS} from './browser-release.mjs';
 import {publishFrontend,safeCause,safePublishReport} from './publish.mjs';
 
 const SHA=/^[a-f0-9]{40}$/,UUID=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
@@ -29,7 +29,7 @@ const operatorStates=new Set(['not_reached','prompted','confirmed','rejected','i
 
 const confirmationStages=new Set(['interface-initializing','question-initialized','answer-returned','input-timeout','input-failed','unavailable']);
 const confirmationTypes=new Set(['string','undefined','null','boolean','number','bigint','symbol','object','function']);
-const confirmationLineLimit=4096,confirmationElapsedLimit=90000;
+const confirmationLineLimit=4096,confirmationElapsedLimit=OPERATOR_CONFIRMATION_TIMEOUT_MS;
 const intrinsicPromiseThen=Promise.prototype.then;
 export function safeConfirmationDiagnostic(value){
   if(value===null||typeof value!=='object'||utilTypes.isProxy(value)||Array.isArray(value))return undefined;
@@ -281,6 +281,7 @@ export async function confirmVisibleRelease({release,timeoutMs,input,output,term
   try{
     terminal=terminalFactory({input,output});
     const waiting=terminal.question('Confirm the visible site is correct, not a challenge/error page.\n'+
+      'Human confirmation wait: '+(timeoutMs/60000)+' minutes for this one question.\n'+
       'At THIS prompt, type the entire line below and press Enter ONCE:\n'+expected+'\n'+
       'Do not submit CONFIRM alone. PS> means the controller is already finished.\nFull-line confirmation: ',{signal});
     // This marks the synchronous question() call returning, not physical

@@ -91,7 +91,15 @@ prepare-only 是受信 main 代码约束，不是 Cloudflare 权限隔离。现�
 
 `prompted` 是原状态标记，早于 readline 构造；新增 `operator-diagnostic` 进度只标 `interface-initializing`、`question-initialized`、`answer-returned`，异常时为 `input-timeout/input-failed`。`question-initialized` 仅代表同步 `question()` 调用已返回其 Promise，不保证该 Promise 尚未完成，不代表屏幕物理显示或人已看到。所有 elapsed 都是有上限的单调程序间隔，不用于推测按键时刻或操作者意图。
 
-唯一返回行先检查原始基本类型，再生成有限字段：`input_type`、`expected_length:48`、最多 4096 的 `received_length`、`length_capped/scan_complete`，及 `empty/control/non_ascii/outer_whitespace/exact_match` 布尔。只扫描最多 4096 个 UTF-16 code units；若扫描截断，未观察到的 control/non_ascii 省略而非报 false。control 包含 C0、DEL/C1；outer_whitespace 只检查原行首尾的空白标志，不修改原行。elapsed 最多 90000ms。非字符串不读取 length、转换或其它成员，精确匹配仍失败。
+唯一返回行先检查原始基本类型，再生成有限字段：`input_type`、`expected_length:48`、最多 4096 的 `received_length`、`length_capped/scan_complete`，及 `empty/control/non_ascii/outer_whitespace/exact_match` 布尔。只扫描最多 4096 个 UTF-16 code units；若扫描截断，未观察到的 control/non_ascii 省略而非报 false。control 包含 C0、DEL/C1；outer_whitespace 只检查原行首尾的空白标志，不修改原行。elapsed 最多 900000ms（15 分钟）。非字符串不读取 length、转换或其它成员，精确匹配仍失败。
+
+### 独立的 15 分钟人工确认预算
+
+人工确认的单次 question 使用完整 `900000ms`，严格大于 10 分钟，从本机 helper 设置输入超时信号起算；此前初始化、导航和机器核验不扣除这 15 分钟。它不代表物理显示或操作者看到提示的时刻。提示同时显示等待分钟数，仍只收一次整行精确的 `CONFIRM` 加空格和完整 40 位 SHA；不跳空行、不重问、不自动确认。
+
+机器检查仍是短预算。默认准备检查最多 90 秒、人工输入最多 900 秒、确认后新页面和状态检查最多 90 秒；单个 promotion 浏览器核验的总上限在开始时固定为这三项之和，即 1080 秒（18 分钟），不随重试或阶段切换重新累计。导航、响应读取和状态请求保留原来的短超时，不因为人工等待而放大到 15 分钟。preflight 和 rollback 不进入人工阶段，仍只有原机器检查预算。发布器其它网络请求和恢复流程的既有限额不变；18 分钟不是整个操作系统进程/全部回退的端到端硬上限。
+
+人工超时仍由真实输入 helper 的 abort 状态标为 `input_timeout`，与当前机器检查 deadline 是否耗尽分开；拒绝、取消和错误继续原归属保护下的失败恢复。长时间人工查看后必须重新验证页面/状态和最后的原生归属，不能用等待前的画面直接完成发布。此源码变更须独立 review、成功 main CI 和全新 inactive candidate，再取得新的真实窗口；旧 670/9e 窗口、candidate baseline 和 CONFIRM 均不能复用。
 
 诊断只按有界自有数据槽投影到新的基本值对象，不执行访问器、Proxy trap、toJSON 或转换钩子，不保存原文、片段、hash、任意输入键、异常 message/stack。stdout 只在 helper 完成原 finally 关闭尝试后打印同样重新投影的最终诊断，不在 question 等待期间打印；关闭失败仍保留原异常语义；私有 journal 保留各阶段，summary 的可选 `confirmation_diagnostic` 保存最后一条安全投影。缺诊断不覆盖 primary；真正回执 I/O/输出故障沿既有 evidence-incomplete 约定处理，不增加 CF 动作或重试。RECEIPT_LIMITS、终态保留、TTY/Edge/challenge、原生归属和所有 0/1/2 POST 路径不变。观察者仅是同步受信 JS 观测接口，任意 thenable 不被读取或吸收；普通原生 Promise 的拒绝作有界收口，不是 CLI 配置入口。
 
