@@ -600,3 +600,57 @@ test('real-api logout and dispose retire pending login requests; late success or
     } finally {firstResponse.resolve(jsonResponse(actor('A'))); secondResponse.resolve(jsonResponse(actor('B'))); await t.close();}
   }
 });
+
+function renderedDialogHandlers(tree) {
+  const confirm = nodes(tree, node => node.type === 'button' && text(node) === '停止采集并返回')[0];
+  const cancel = nodes(tree, node => node.type === 'button' && text(node) === '取消，保留采集')[0];
+  assert.ok(confirm && cancel, 'read handlers from the actual compiled App template');
+  return {confirm, cancel, confirmClick:confirm.props.onClick, cancelClick:cancel.props.onClick};
+}
+
+test('rendered dialog retired by permission revocation rejects both retained DOM callbacks without null access', async () => {
+  const t = await app({hash:'#dashboard'});
+  try {
+    await startCapture(t); await returnHome(t); const old = renderedDialogHandlers(t.tree);
+    t.api.driver.actor = actor('A', []); t.env.events[0].listeners.revoked(); await flush();
+    assert.equal(t.state.navState.pending, null); assert.equal(t.state.route.state, 'forbidden');
+    assert.equal(nodes(t.tree, node => node === old.confirm || node === old.cancel).length, 0, 'the old DOM nodes were unmounted');
+    const before = {generation:t.api.connection.generation, calls:t.api.driver.calls.length,
+      stops:t.env.streams[0].track.stopped, sockets:t.env.sockets.length, accepted:t.state.navState.accepted.hash};
+    assert.doesNotThrow(() => old.confirmClick(new Event('click')));
+    assert.doesNotThrow(() => old.cancelClick(new Event('click')));
+    await flush();
+    assert.deepEqual({generation:t.api.connection.generation, calls:t.api.driver.calls.length,
+      stops:t.env.streams[0].track.stopped, sockets:t.env.sockets.length, accepted:t.state.navState.accepted.hash}, before);
+    assert.equal(t.state.control.active.value, false); assert.equal(dialog(t.tree).length, 0);
+  } finally {await t.close();}
+});
+
+async function rejectRetainedDialogAWhileBIsPending(action) {
+  const t = await app({hash:'#dashboard'});
+  try {
+    await startCapture(t); const idA = await returnHome(t), old = renderedDialogHandlers(t.tree);
+    old.cancelClick(new Event('click')); await flush(); assert.equal(t.state.navState.pending, null);
+    const idB = await returnHome(t); assert.notEqual(idA, idB);
+    const current = renderedDialogHandlers(t.tree); assert.notEqual(current.confirm, old.confirm);
+    const before = {generation:t.api.connection.generation, calls:t.api.driver.calls.length,
+      stops:t.env.streams[0].track.stopped, sockets:t.env.sockets.length, sequence:t.state.navState.sequence};
+    assert.doesNotThrow(() => old[action + 'Click'](new Event('click'))); await flush();
+    assert.equal(t.state.navState.pending?.id, idB, 'A must not read the dynamic B.id or consume B');
+    assert.equal(t.state.navState.pending.phase, 'prompt'); assert.equal(dialog(t.tree).length, 1);
+    assert.equal(t.state.page, 'dashboard'); assert.equal(t.state.control.active.value, true);
+    assert.deepEqual({generation:t.api.connection.generation, calls:t.api.driver.calls.length,
+      stops:t.env.streams[0].track.stopped, sockets:t.env.sockets.length, sequence:t.state.navState.sequence}, before);
+    current.confirmClick(new Event('click')); await flush();
+    assert.equal(t.state.page, 'home'); assert.equal(t.state.navState.pending, null);
+    assert.equal(t.env.streams[0].track.stopped, before.stops + 1, 'only B own confirmation stops capture once');
+  } finally {await t.close();}
+}
+
+test('rendered dialog A confirm callback cannot confirm the newer pending dialog B', async () => {
+  await rejectRetainedDialogAWhileBIsPending('confirm');
+});
+
+test('rendered dialog A cancel callback cannot dismiss the newer pending dialog B', async () => {
+  await rejectRetainedDialogAWhileBIsPending('cancel');
+});

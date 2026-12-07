@@ -74,6 +74,10 @@ const current = computed(() => { const resolved = route.value; return resolved.o
 const page = computed(() => route.value.ok && route.value.state === 'available' ? route.value.route.id : null)
 const homeRoute = computed(() => route.value.ok && route.value.route.id === 'home')
 const navigationBusy = computed(() => !!navState.value.pending || !!navState.value.traversal)
+const renderedDialogs = computed(() => {
+  const intent = navState.value.pending
+  return intent?.phase === 'prompt' ? [intent] : []
+})
 const homeCounts = computed<HomeCountsSummary>(() => {
   if (!can('alerts.read')) return { state: 'forbidden' }
   const value = countsSummary.value
@@ -460,11 +464,11 @@ onBeforeUnmount(() => {
           <button v-if="connection.notice && businessReady" class="text-button" type="button" @click="connection.notice = ''">关闭提示</button>
         </section>
         <p v-if="navState.notice" class="feedback" role="status">{{ navState.notice }}</p>
-        <section v-if="navState.pending?.phase === 'prompt'" class="card navigation-confirm" role="dialog" aria-modal="true" aria-labelledby="leave-capture-title">
+        <section v-for="intent in renderedDialogs" :key="intent.id" class="card navigation-confirm" role="dialog" aria-modal="true" aria-labelledby="leave-capture-title">
           <h2 id="leave-capture-title">停止采集并返回业务首页？</h2>
           <p>当前摄像头采集或设备授权仍在进行。确认将释放设备；之后需要手动重新开启。</p>
-          <div><button class="button" type="button" @click="cancelNavigation(navState.pending.id)">取消，保留采集</button>
-            <button class="button primary" type="button" @click="confirmNavigation(navState.pending.id)">停止采集并返回</button></div>
+          <div><button class="button" type="button" @click="cancelNavigation(intent.id)">取消，保留采集</button>
+            <button class="button primary" type="button" @click="confirmNavigation(intent.id)">停止采集并返回</button></div>
         </section>
         <div class="service-content" :class="{ 'is-unverified': !businessReady || connection.revalidating }">
         <div v-if="!businessReady || connection.revalidating" class="service-cover"><strong>{{ authLabel || '服务暂不可用' }}</strong><p>下方为上次已加载内容，尚未确认有效；恢复后将核验权限并刷新。</p><button class="button" type="button" @click="recheck">重新检测</button></div>
