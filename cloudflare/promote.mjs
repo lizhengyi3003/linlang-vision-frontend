@@ -2,76 +2,265 @@ import {createRequire} from 'node:module';
 import {createInterface} from 'node:readline/promises';
 import {stdin,stdout} from 'node:process';
 import {execFileSync} from 'node:child_process';
-import {mkdir,open,unlink} from 'node:fs/promises';
+import * as fs from 'node:fs/promises';
+import {constants} from 'node:fs';
 import {dirname,join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {homedir} from 'node:os';
 import {randomUUID} from 'node:crypto';
 import {loadCandidateFromRun,REPOSITORY} from './candidate.mjs';
-import {createBrowserReleaseVerifier} from './browser-release.mjs';
-import {publishFrontend} from './publish.mjs';
+import {createBrowserReleaseVerifier,safeBrowserDiagnostic} from './browser-release.mjs';
+import {publishFrontend,safeCause,safePublishReport} from './publish.mjs';
+
+const SHA=/^[a-f0-9]{40}$/,UUID=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const own=(v,k)=>{try{const d=Object.getOwnPropertyDescriptor(v||{},k);return d&&'value'in d?d.value:undefined;}catch{return undefined;}};
+export const RECEIPT_LIMITS=Object.freeze({recordBytes:16384,journalBytes:262144,terminalReserve:65536,progressRecords:512,summaryBytes:32768,errorCodes:8});
+const receiptCodes=new Set(['LOCAL_RECEIPT_INIT_FAILED','LOCAL_RECEIPT_PATH_UNTRUSTED','LOCAL_RECEIPT_ACL_UNVERIFIABLE',
+  'LOCAL_RECEIPT_IO_FAILED','LOCAL_RECEIPT_BUDGET_EXCEEDED','LOCAL_RECEIPT_FORMAT_FAILED',
+  'LOCAL_RECEIPT_CLOSE_FAILED','LOCAL_RECEIPT_SUMMARY_FAILED','LOCAL_RECEIPT_OBSERVER_FAILED','LOCAL_RECEIPT_OUTPUT_FAILED']);
+const operatorStates=new Set(['not_reached','prompted','confirmed','rejected','input_timeout','input_failed']);
+const outcomes=new WeakMap();
+export const promotionResultFor=error=>error&&typeof error==='object'?outcomes.get(error):undefined;
+function problem(code){const error=new Error(code);error.code=code;return error;}
+function addCode(list,error,fallback='LOCAL_RECEIPT_IO_FAILED'){
+  const code=receiptCodes.has(own(error,'code'))?own(error,'code'):fallback;
+  if(!list.includes(code)&&list.length<RECEIPT_LIMITS.errorCodes)list.push(code);
+}
+function safeOutcome(value){
+  const clean={schema:1,autoRetryAllowed:false,
+    publication_status:['verified','failed','not-attempted','skipped','unknown'].includes(own(value,'publication_status'))?own(value,'publication_status'):'unknown',
+    operator_state:operatorStates.has(own(value,'operator_state'))?own(value,'operator_state'):'not_reached'};
+  if(own(value,'result'))clean.result=safePublishReport(own(value,'result'));
+  if(own(value,'primary'))clean.primary=safeCause(own(value,'primary'));
+  if(SHA.test(own(value,'release')||''))clean.release=own(value,'release');
+  const codes=own(value,'evidence_errors');
+  clean.evidence_errors=Array.isArray(codes)?[...new Set(codes.filter(v=>receiptCodes.has(v)))].slice(0,RECEIPT_LIMITS.errorCodes):[];
+  return clean;
+}
+function safeRecord(value){
+  const phase=own(value,'phase');
+  if(!['initialized','verified-github-candidate','rollback-snapshot','activation-attempt','native-active','native-restored',
+    'browser-diagnostic','primary-failure','operator','failure','publication-outcome'].includes(phase))throw problem('LOCAL_RECEIPT_FORMAT_FAILED');
+  const clean={phase};
+  if(phase==='browser-diagnostic')clean.diagnostic=safeBrowserDiagnostic(own(value,'diagnostic'));
+  else if(phase==='operator')clean.operator_state=operatorStates.has(own(value,'operator_state'))?own(value,'operator_state'):'not_reached';
+  else if(phase==='failure'){
+    clean.cause=safeCause(own(value,'cause'));if(own(value,'report'))clean.report=safePublishReport(own(value,'report'));
+  }else if(phase==='publication-outcome')clean.outcome=safeOutcome(own(value,'outcome'));
+  else {
+    clean.report=safePublishReport(own(value,'report')||value);
+    const marker=own(value,'marker');
+    if(typeof marker==='string'&&/^class-release:[a-f0-9]{40}:[a-f0-9-]{36}$/i.test(marker))clean.marker=marker;
+    const provenance=own(value,'provenance');
+    if(provenance){clean.provenance={};
+      for(const k of ['preparation_run_id','preparation_run_attempt','artifact_id'])if(/^[1-9][0-9]{0,19}$/.test(String(own(provenance,k)||'')))clean.provenance[k]=String(own(provenance,k));
+      if(/^sha256:[a-f0-9]{64}$/.test(own(provenance,'artifact_digest')||''))clean.provenance.artifact_digest=own(provenance,'artifact_digest');}
+  }
+  return clean;
+}
+
+// Only read the current token's SID and this path's DACL. No ACL modification,
+// elevation, execution-policy override, shell interpolation or token environment.
+export function readWindowsAcl(path,{run=execFileSync,environment=process.env}={}){
+  const script="$ErrorActionPreference='Stop';$p=([Console]::In.ReadToEnd()|ConvertFrom-Json).path;"+
+    "$a=Get-Acl -LiteralPath $p;$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;"+
+    "$r=@($a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])|ForEach-Object {"+
+    "@{sid=$_.IdentityReference.Value;allow=($_.AccessControlType -eq 'Allow');rights=[int]$_.FileSystemRights;"+
+    "applies=(($_.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -eq 0)}});"+
+    "@{sid=$sid;owner=$a.GetOwner([Security.Principal.SecurityIdentifier]).Value;access=$r}|ConvertTo-Json -Depth 4 -Compress";
+  try{return JSON.parse(run('powershell.exe',['-NoLogo','-NoProfile','-NonInteractive','-Command',script],{
+    input:JSON.stringify({path}),encoding:'utf8',timeout:3000,maxBuffer:16384,windowsHide:true,
+    env:Object.fromEntries(['SystemRoot','WINDIR'].filter(k=>typeof environment[k]==='string').map(k=>[k,environment[k]])),
+    stdio:['pipe','pipe','ignore']}));}catch{throw problem('LOCAL_RECEIPT_ACL_UNVERIFIABLE');}
+}
+export function verifyWindowsAcl(document){
+  const sid=own(document,'sid'),access=own(document,'access');
+  if(!/^S-1-5-21-(?:[0-9]+-){2}[0-9]+-[0-9]+$/.test(sid||'')||own(document,'owner')!==sid||!Array.isArray(access)||!access.length)
+    throw problem('LOCAL_RECEIPT_ACL_UNVERIFIABLE');
+  let rights=0;
+  for(const rule of access){
+    if(own(rule,'allow')!==true||![sid,'S-1-5-18','S-1-5-32-544'].includes(own(rule,'sid'))||!Number.isInteger(own(rule,'rights'))||typeof own(rule,'applies')!=='boolean')
+      throw problem('LOCAL_RECEIPT_PATH_UNTRUSTED');
+    if(own(rule,'sid')===sid&&own(rule,'applies'))rights|=own(rule,'rights');
+  }
+  if((rights&0x1f01ff)!==0x1f01ff)throw problem('LOCAL_RECEIPT_PATH_UNTRUSTED');
+  return true;
+}
+async function rejectLinkedAncestry(path,io){
+  let at=resolve(path);
+  while(true){const stat=await io.lstat(at);if(stat.isSymbolicLink()||!stat.isDirectory())throw problem('LOCAL_RECEIPT_PATH_UNTRUSTED');
+    if(resolve(await io.realpath(at)).toLowerCase()!==at.toLowerCase())throw problem('LOCAL_RECEIPT_PATH_UNTRUSTED');
+    const parent=dirname(at);if(parent===at)break;at=parent;}
+}
+export async function verifyPrivateReceiptPath(path,{io=fs,platform=process.platform,acl=readWindowsAcl,file=false,uid=process.getuid?.()}={}){
+  const stat=await io.lstat(path);
+  if(stat.isSymbolicLink()||!(file?stat.isFile():stat.isDirectory())||resolve(await io.realpath(path)).toLowerCase()!==resolve(path).toLowerCase())throw problem('LOCAL_RECEIPT_PATH_UNTRUSTED');
+  if(platform==='win32')verifyWindowsAcl(await acl(path));
+  else if(platform==='linux'||platform==='darwin'){
+    if(!Number.isInteger(uid)||stat.uid!==uid||(stat.mode&0o777)!==(file?0o600:0o700))throw problem('LOCAL_RECEIPT_PATH_UNTRUSTED');
+  }else throw problem('LOCAL_RECEIPT_ACL_UNVERIFIABLE');
+  return true;
+}
+export async function createLocalJournal({env=process.env,io=fs,platform=process.platform,acl=readWindowsAcl,uid=process.getuid?.()}={}){
+  const base=resolve(env.LOCALAPPDATA||join(homedir(),'.local','share'));
+  const options={io,platform,acl,uid};let directory=base,lock,handle,receipt,summary,lockPath;
+  try{
+    // Check existing ancestors before creating descendants: recursive mkdir can
+    // otherwise traverse a pre-existing junction. Never repair ACLs implicitly.
+    await rejectLinkedAncestry(base,io);await verifyPrivateReceiptPath(base,options);
+    for(const name of ['ClassVision','release-control']){
+      directory=join(directory,name);try{await io.mkdir(directory,{mode:0o700});}catch(error){if(error.code!=='EEXIST')throw error;}
+      await verifyPrivateReceiptPath(directory,options);
+    }
+    lockPath=join(directory,'frontend-promotion.lock');
+    try{lock=await io.open(lockPath,constants.O_CREAT|constants.O_EXCL|constants.O_WRONLY|(constants.O_NOFOLLOW||0),0o600);}
+    catch(error){if(error.code==='EEXIST')throw problem('LOCAL_PROMOTION_LOCKED_INSPECT_BEFORE_REMOVING');throw error;}
+    await verifyPrivateReceiptPath(lockPath,{...options,file:true});
+    receipt=join(directory,'promotion-'+Date.now()+'-'+randomUUID()+'.jsonl');summary=receipt+'.result.json';
+    handle=await io.open(receipt,constants.O_CREAT|constants.O_EXCL|constants.O_WRONLY|(constants.O_NOFOLLOW||0),0o600);
+    await verifyPrivateReceiptPath(receipt,{...options,file:true});
+  }catch(error){
+    try{await handle?.close();}catch{}
+    if(lock){try{await lock.close();}catch{}try{await io.unlink(lockPath);}catch{}}
+    if(receiptCodes.has(error.code)||error.code==='LOCAL_PROMOTION_LOCKED_INSPECT_BEFORE_REMOVING')throw error;
+    throw problem('LOCAL_RECEIPT_INIT_FAILED');
+  }
+  let queue=Promise.resolve(),bytes=0,progress=0,activated=false,closed=false;
+  const errors=[];
+  async function writeAll(target,data){let offset=0;while(offset<data.length){const written=await target.write(data,offset,data.length-offset);
+    if(!Number.isInteger(written?.bytesWritten)||written.bytesWritten<=0||written.bytesWritten>data.length-offset)throw problem('LOCAL_RECEIPT_IO_FAILED');offset+=written.bytesWritten;}await target.sync();}
+  function enqueue(value,terminal=false){
+    let buffer;
+    try{buffer=Buffer.from(JSON.stringify(safeRecord(value))+'\n');
+      if(closed||buffer.length>RECEIPT_LIMITS.recordBytes||bytes+buffer.length>RECEIPT_LIMITS.journalBytes-(terminal?0:RECEIPT_LIMITS.terminalReserve)
+        ||!terminal&&progress>=RECEIPT_LIMITS.progressRecords)throw problem('LOCAL_RECEIPT_BUDGET_EXCEEDED');
+    }catch(error){addCode(errors,error);return Promise.reject(error);}
+    bytes+=buffer.length;if(!terminal)progress++;
+    const pending=queue.then(()=>writeAll(handle,buffer));
+    queue=pending.catch(error=>{addCode(errors,error);});return pending;
+  }
+  return {receipt,summary,
+    async snapshot(value){
+      if(!activated&&errors.length)throw problem(errors[0]);
+      try{await enqueue(value,true);
+        // An earlier queued observer may have failed while this write waited.
+        // Drain first, then enforce the activation fence as well as at entry.
+        if(!activated&&errors.length)throw problem(errors[0]);
+        if(value.phase==='activation-attempt')activated=true;}
+      catch(error){if(!activated)throw error;}
+    },
+    observe(value){try{void enqueue(value).catch(()=>{});}catch(error){addCode(errors,error);}},
+    async finalize(value){
+      const outcome=safeOutcome(value);for(const code of outcome.evidence_errors)addCode(errors,{code});
+      try{await enqueue({phase:'publication-outcome',outcome},true);}catch(error){addCode(errors,error);}
+      await queue;closed=true;
+      try{await handle.close();}catch{addCode(errors,{},'LOCAL_RECEIPT_CLOSE_FAILED');}
+      try{await lock.close();await io.unlink(lockPath);}catch{addCode(errors,{},'LOCAL_RECEIPT_CLOSE_FAILED');}
+      let contract={...outcome,evidence_errors:[...errors],receipt_status:errors.length?'incomplete':'complete',
+        outcome:outcome.publication_status==='verified'?(errors.length?'published-evidence-incomplete':'published-verified'):'publication-not-verified',summary_persisted:true};
+      let pending;
+      try{
+        const data=Buffer.from(JSON.stringify(contract,null,2)+'\n');if(data.length>RECEIPT_LIMITS.summaryBytes)throw problem('LOCAL_RECEIPT_BUDGET_EXCEEDED');
+        pending=await io.open(summary+'.pending',constants.O_CREAT|constants.O_EXCL|constants.O_WRONLY|(constants.O_NOFOLLOW||0),0o600);
+        await verifyPrivateReceiptPath(summary+'.pending',{...options,file:true});
+        await writeAll(pending,data);await pending.close();pending=null;await io.rename(summary+'.pending',summary);
+      }catch(error){addCode(errors,error,'LOCAL_RECEIPT_SUMMARY_FAILED');contract={...contract,receipt_status:'incomplete',summary_persisted:false,
+        outcome:outcome.publication_status==='verified'?'published-evidence-incomplete':'publication-not-verified',evidence_errors:[...errors]};
+        try{await pending?.close();}catch{}}
+      return {...contract,complete:contract.receipt_status==='complete',receipt,summary:contract.summary_persisted?summary:null};
+    },
+  };
+}
 
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 export function requireCleanRelease(sha,{git=(...args)=>execFileSync('git',['-C',root,...args],{encoding:'utf8',stdio:['ignore','pipe','ignore']})}={}) {
-  if(!/^[a-f0-9]{40}$/.test(sha||'')) throw new Error('LOCAL_RELEASE_SHA_REQUIRED');
+  if(!/^[a-f0-9]{40}$/.test(sha||'')) throw problem('LOCAL_RELEASE_SHA_REQUIRED');
   try {
     if(git('rev-parse','HEAD').trim()!==sha || git('status','--porcelain','--untracked-files=normal').trim()
       || !/^https:\/\/github\.com\/lizhengyi3003\/linlang-vision-frontend(?:\.git)?$/.test(git('remote','get-url','origin').trim()))
       throw new Error('LOCAL_CHECKOUT_NOT_EXACT_CLEAN_RELEASE');
-  } catch {throw new Error('LOCAL_CHECKOUT_NOT_EXACT_CLEAN_RELEASE');}
+  } catch {throw problem('LOCAL_CHECKOUT_NOT_EXACT_CLEAN_RELEASE');}
 }
+export async function confirmVisibleRelease({release,timeoutMs,input,output,terminalFactory=createInterface,observe=()=>{}}){
+  const signal=AbortSignal.timeout(timeoutMs);let terminal,primary;
+  observe('prompted');
+  try{
+    terminal=terminalFactory({input,output});
+    const answer=await terminal.question('Confirm the visible site is correct, not a challenge/error page.\nType CONFIRM '+release+': ',{signal});
+    const accepted=answer==='CONFIRM '+release;observe(accepted?'confirmed':'rejected');return accepted;
+  }catch(error){primary=error;observe(signal.aborted?'input_timeout':'input_failed');throw error;}
+  finally{try{terminal?.close();}catch(error){if(!primary)throw error;}}
+}
+
+// Explicit JS dependency injection is for synthetic tests only. The CLI exposes
+// none of these seams through a candidate, environment flag or command argument.
 export async function promoteLocal({env=process.env,input=stdin,output=stdout,
-  load=loadCandidateFromRun,checkCheckout=requireCleanRelease,loadChromium}={}) {
-  if(env.CI==='true' || env.GITHUB_ACTIONS==='true' || !input.isTTY || !output.isTTY) throw new Error('LOCAL_INTERACTIVE_BROWSER_REQUIRED');
-  const selected=await load({runId:env.PREPARED_RUN_ID,token:env.GH_TOKEN});
-  checkCheckout(selected.candidate.release);
-  const directory=join(env.LOCALAPPDATA||join(homedir(),'.local','share'),'ClassVision','release-control');
-  await mkdir(directory,{recursive:true,mode:0o700});
-  const lockPath=join(directory,'frontend-promotion.lock');
-  let lock,journal;
-  try {
-    try {lock=await open(lockPath,'wx',0o600);} catch {throw new Error('LOCAL_PROMOTION_LOCKED_INSPECT_BEFORE_REMOVING');}
-    const receipt=join(directory,'promotion-'+Date.now()+'-'+randomUUID()+'.jsonl');
-    journal=await open(receipt,'wx',0o600);
-    let active=null;
-    const record=async value=>{
-      await journal.write(JSON.stringify(value)+'\n');await journal.sync();
-      if(value.phase==='native-active'){
-        active=value;output.write('Pending browser confirmation: deployment '+value.deployment_id+' version '+value.version_id+'\n');
-      }
-    };
-    await record({phase:'verified-github-candidate',...selected.provenance,candidate:selected.candidate});
-    output.write('Prepared SHA: '+selected.candidate.release+'\nNative version: '+selected.candidate.version_id+
-      '\nPrepared artifact digest: '+selected.provenance.artifact_digest+'\nSource dist digest: '+selected.candidate.source_dist.artifact_digest+'\nPrevious deployment: '+selected.candidate.previous.deployment_id+'\nReceipt: '+receipt+'\n');
+  load=loadCandidateFromRun,checkCheckout=requireCleanRelease,loadChromium,
+  journalFactory=createLocalJournal,publisher=publishFrontend,terminalFactory=createInterface}={}) {
+  if(env.CI==='true'||env.GITHUB_ACTIONS==='true'||!input.isTTY||!output.isTTY)throw problem('LOCAL_INTERACTIVE_BROWSER_REQUIRED');
+  const errors=[];let boundary=false,active=null,result,primary,hasPrimary=false,release,operatorState='not_reached';
+  const journal=await journalFactory({env});
+  const observe=value=>{try{journal.observe(value);}catch(error){addCode(errors,error,'LOCAL_RECEIPT_OBSERVER_FAILED');}};
+  const say=text=>{try{output.write(text);}catch(error){if(!boundary)throw problem('LOCAL_RECEIPT_OUTPUT_FAILED');
+    addCode(errors,error,'LOCAL_RECEIPT_OUTPUT_FAILED');}};
+  const record=async value=>{
+    if(value.phase==='native-active')active=value;
+    try{await journal.snapshot(value);}
+    catch(error){if(!boundary)throw error;addCode(errors,error);}
+    if(value.phase==='activation-attempt')boundary=true;
+    if(value.phase==='native-active')say('Pending browser confirmation: deployment '+value.deployment_id+' version '+value.version_id+'\n');
+  };
+  try{
+    // Failure recording exists before GitHub reads, checkout checks and module
+    // loading. The imported function finalizes it too, not only its CLI catch.
+    await record({phase:'initialized'});
+    const selected=await load({runId:env.PREPARED_RUN_ID,token:env.GH_TOKEN});
+    release=selected.candidate.release;checkCheckout(release);
+    await record({phase:'verified-github-candidate',release,version_id:selected.candidate.version_id,provenance:selected.provenance});
+    say('Prepared SHA: '+release+'\nNative version: '+selected.candidate.version_id+
+      '\nPrepared artifact digest: '+selected.provenance.artifact_digest+'\nSource dist digest: '+selected.candidate.source_dist.artifact_digest+
+      '\nPrevious deployment: '+selected.candidate.previous.deployment_id+'\n');
     const require=createRequire(import.meta.url);
     const chromium=loadChromium?await loadChromium():require(env.BROWSER_PLAYWRIGHT_MODULE||'@playwright/test').chromium;
-    const releaseCheck=createBrowserReleaseVerifier({chromium,environment:env,confirm:async({release,timeoutMs})=>{
-      if(!active || active.release!==release || active.version_id!==selected.candidate.version_id)return false;
-      output.write('Confirming native deployment '+active.deployment_id+'; prepared artifact '+selected.provenance.artifact_digest+'\n');
-      const terminal=createInterface({input,output});
-      try {
-        const answer=await terminal.question('Confirm the visible site is correct, not a challenge/error page.\nType CONFIRM '+release+': ',
-          {signal:AbortSignal.timeout(timeoutMs)});
-        return answer==='CONFIRM '+release;
-      } finally {terminal.close();}
-    }});
-    // This entrypoint always injects the real browser verifier. It has no
-    // HTTP fallback, skip-confirm option, cookie input or public callback.
-    const result=await publishFrontend({operation:'promote',candidate:selected.candidate,releaseCheck,
-      env:{...env,GITHUB_REPOSITORY:REPOSITORY,RELEASE_SHA:selected.candidate.release},onSnapshot:record});
-    if(result.status!=='verified') {await record({phase:'not-published',result});throw new Error('LOCAL_PROMOTION_SKIPPED');}
-    await record({phase:'complete',result});output.write(JSON.stringify(result)+'\n');
-    return {result,receipt};
-  } finally {
-    try {await journal?.close();} catch {}
-    if(lock){await lock.close();await unlink(lockPath);}
+    const releaseCheck=createBrowserReleaseVerifier({chromium,environment:env,
+      onDiagnostic:diagnostic=>observe({phase:'browser-diagnostic',diagnostic}),
+      confirm:async({release:requested,timeoutMs})=>{
+        if(!active||active.release!==requested||active.version_id!==selected.candidate.version_id)return false;
+        say('Confirming native deployment '+active.deployment_id+'; prepared artifact '+selected.provenance.artifact_digest+'\n');
+        return confirmVisibleRelease({release:requested,timeoutMs,input,output,terminalFactory,
+          observe:state=>{operatorState=state;observe({phase:'operator',operator_state:state});}});
+      }});
+    // Always the real browser verifier in production; no HTTP fallback.
+    result=await publisher({operation:'promote',candidate:selected.candidate,releaseCheck,
+      env:{...env,GITHUB_REPOSITORY:REPOSITORY,RELEASE_SHA:release},onSnapshot:record,onDiagnostic:observe});
+    if(result.status!=='verified')throw problem('LOCAL_PROMOTION_SKIPPED');
+    if(result.diagnostic_delivery_failed||result.public_health?.diagnostic_delivery_failed)addCode(errors,{},'LOCAL_RECEIPT_OBSERVER_FAILED');
+  }catch(error){
+    primary=error;hasPrimary=true;
+    // Only receipt I/O is contained here; publisher/domain errors have already
+    // followed the original ownership/recovery path and remain the primary.
+    try{await journal.snapshot({phase:'failure',cause:safeCause(error),report:own(error,'report')});}
+    catch(receiptError){addCode(errors,receiptError);}
   }
+  const outcome=safeOutcome({publication_status:result?.status==='verified'?'verified':boundary?'failed':result?.status==='skipped'?'skipped':'not-attempted',
+    result:result||own(primary,'report'),primary:hasPrimary?safeCause(primary):undefined,release,operator_state:operatorState,evidence_errors:errors});
+  let saved;
+  try{saved=await journal.finalize(outcome);}
+  catch(error){addCode(errors,error,'LOCAL_RECEIPT_SUMMARY_FAILED');saved={complete:false,receipt_status:'incomplete',summary_persisted:false};}
+  const complete=saved.complete===true&&errors.length===0;
+  const contract={...outcome,receipt_status:complete?'complete':'incomplete',summary_persisted:saved.summary_persisted===true,
+    outcome:outcome.publication_status==='verified'?(complete?'published-verified':'published-evidence-incomplete'):'publication-not-verified',
+    evidence_errors:[...new Set([...outcome.evidence_errors,...(saved.evidence_errors||[]).filter(v=>receiptCodes.has(v)),...errors])].slice(0,RECEIPT_LIMITS.errorCodes)};
+  if(hasPrimary){if(primary&&typeof primary==='object')outcomes.set(primary,contract);throw primary;}
+  if(!complete){const error=problem('LOCAL_PUBLISHED_EVIDENCE_INCOMPLETE');error.report=contract;outcomes.set(error,contract);throw error;}
+  return {result,receipt:journal.receipt,summary:saved.summary,contract};
 }
 if(process.argv[1] && resolve(process.argv[1])===fileURLToPath(import.meta.url)) {
-  try {await promoteLocal();}
+  try {const value=await promoteLocal();console.log(JSON.stringify(value.contract));}
   catch(error) {
-    console.error(/^[A-Z_]+$/.test(error?.message||'')?error.message:'LOCAL_PROMOTION_FAILED');
-    if(error?.report) console.error(JSON.stringify(error.report));
+    const contract=promotionResultFor(error);
+    console.error(JSON.stringify(contract||{schema:1,outcome:'publication-not-verified',publication_status:'not-attempted',
+      receipt_status:'incomplete',autoRetryAllowed:false,primary:safeCause(error)}));
     process.exitCode=1;
   }
 }

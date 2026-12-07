@@ -71,6 +71,36 @@ prepare-only 是受信 main 代码约束，不是 Cloudflare 权限隔离。现�
 
 普通 Windows 路径为 LOCALAPPDATA/ClassVision/release-control。回执只含版本、SHA、摘要和状态，不保存登录密码、API key、Cookie、HTML 或响应体。遇遗留 lock 先检查是否还有发布进程，不自动超时抢锁。
 
+## 持久失败回执与退出契约
+
+`promoteLocal()` 的 import 调用和 CLI 使用同一生命周期。在读取候选、核工作树或加载浏览器模块之前，先建立私有日志及串行锁并同步初始记录；候选读取失败也走失败记录和关闭流程。返回/抛错前同步日志，关闭文件并尝试写入独立的 `.jsonl.result.json` 摘要。不能把控制台最后一行当成唯一证据。
+
+摘要将两件事分开：
+
+| 字段/结果 | 含义及操作约束 |
+| --- | --- |
+| `publication_status` | `verified`、`failed`、`not-attempted`、`skipped` 或 `unknown`；不由退出码猜测 |
+| `receipt_status` | `complete` 或 `incomplete`，与网站是否已切流独立 |
+| `published-verified` | 本次发布验证已通过，且回执关闭/持久化成功 |
+| `published-evidence-incomplete` | 发布验证已经通过，但日志、关闭、控制台进度或摘要有故障；保留实际 source/version/deployment 事实，**不能解释成未上线或已回退** |
+| `publication-not-verified` | 本次没有得到发布验证成功；须分别看 primary、原生归属和回退结果，不能据此假定网站当前版本 |
+| `summary_persisted` | 摘要文件是否成功写完、同步、关闭和改名；`false` 时不要把 `.pending` 当终态 |
+| `autoRetryAllowed:false` | 所有终态都禁止包装器或调用者据退出失败自动重放提升 |
+
+`published-evidence-incomplete` 的 CLI 仍以非零退出。import 调用会抛出固定 `LOCAL_PUBLISHED_EVIDENCE_INCOMPLETE`，其 `.report` 明示上述契约；原始领域失败则保留同一异常对象，可用 `promotionResultFor(error)` 取本次安全终态。冻结的异常对象也不要求修改。调用者不得按“非零=未发布”补发，也不得把日志错误包装成回退成功。
+
+激活前关键日志写入、同步、预算或权限核对失败，必须在任何本次切流 POST 前停止；等待中的诊断队列也要在激活栅栏重新检查。`activation-attempt` 成功持久化之后，日志故障只收集为有界证据副因，不向 publisher 抛回以触发额外 Cloudflare 操作。若同时发生真正浏览器/候选/归属/验证失败，仍由原领域异常走原有归属保护下的恢复路径，日志故障不吞掉它、不扩大恢复权限。
+
+原始 primary 首次确定后不被 retry、cleanup、回退错误或日志 I/O 覆盖。浏览器记录首次/末次观察失败、固定阶段、代次/失败计数、实际观察到的 deadline 是否耗尽、挑战状态以及确认前后状态；TTY 单独记录 `prompted/confirmed/rejected/input_timeout/input_failed`，只有实际 abort 信号才标 input_timeout。原生恢复、各个旧 release 的浏览器检查与后续归属核对分别保留，不能用其中一项成功代表其余成功。
+
+默认不记录原始 message/stack、完整 error.report、URL/query、HTML、请求/响应体、header、输入内容、环境变量、绑定值、Cookie 或凭据。错误类型/代码/阶段/网络代码仅接受固定白名单；可选栈帧仅保留三个发布模块内的相对文件名及限量行列。访问器不被当作可序列化数据调用，Node 懒加载 stack 无安全数据字段时可省略。未知代码记 `UNCLASSIFIED`。诊断观察者为同步入队接口，拒绝被收口；不引入后台未处理异常来代替终态。
+
+单条日志最多 16 KiB，JSONL 最多 256 KiB，预留 64 KiB 给终态；最多接收 512 条普通进度记录、8 个不同证据错误码，摘要最多 32 KiB。超预算只标故障，不能无限排队或延长原浏览器验证预算。日志写入处理短写并同步；每个摘要用唯一新文件写完后改名。强杀/断电仍可能只留下部分日志或 `.pending`，本包不承诺跨整机故障的完整事务。
+
+Windows 在创建子目录前先拒绝现有祖先的链接/junction，并用只读 `Get-Acl` 检查受信父目录与新文件的实际 DACL/owner：当前用户必须拥有适用于该对象的 FullControl，只允许该用户、SYSTEM、Administrators 的 Allow ACE，不允许其他读者或不可验证项。`mode:0600/0700` 不作为 Windows ACL 保证。不提权、不改 ACL、不覆盖安全策略；实际父目录权限不合格或只读探针失败就拒绝提升，须另行解决私有存储能力缺口。POSIX 检查当前 uid 与目录 0700/文件 0600。目录权限和 no-follow/exclusive 创建不提供同一操作系统用户的恶意进程隔离。
+
+本包只做合成 native/浏览器/TTY、内存文件系统和故障注入回归；没有用真实 Windows 用户目录证明 ACL 已满足，也没有重新运行 Edge、原生切流或回退。所有测试注入仅是受信源码调用的 JS 参数，CLI、环境变量或候选不能开启跳过 TTY、浏览器或人工确认的路径。旧失败窗口的更细原因仍未知，不能用新诊断源码推断旧错误是超时、挑战或未确认；下次正常发布还需要新的精确候选和批准窗口。
+
 ## 失败和回退
 
 浏览器不支持、基线已变、main 已前进、制品损坏或旧站无法检查，均在切流前失败。切流后检查失败、拒绝确认、超时或配置变化，只有当前 deployment ID、独有 candidate version 和 marker 仍属于本次时，才恢复原百分比列表。其他发布者接管时拒绝覆盖。

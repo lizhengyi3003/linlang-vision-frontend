@@ -1,6 +1,6 @@
 import test,{after} from 'node:test';
 import assert from 'node:assert/strict';
-import {createBrowserReleaseVerifier} from './browser-release.mjs';
+import {createBrowserReleaseVerifier,safeOriginalError,safeBrowserDiagnostic} from './browser-release.mjs';
 import {requireCleanRelease,promoteLocal} from './promote.mjs';
 const originalFetch=globalThis.fetch;
 globalThis.fetch=()=>{throw new Error('REAL_NETWORK_FORBIDDEN');};
@@ -18,6 +18,7 @@ function fixture(options={}){
     on(name,handler){handlers[name]=handler;},
     async goto(url){
       state.gotos++;
+      if(options.gotoError)throw options.gotoError(state.gotos);
       if(options.autoChallenge)emitChallenge();
       for(const [kind,media] of [['script','application/javascript'],['stylesheet','text/css']]){
         handlers.response?.({request:()=>({resourceType:()=>kind,redirectedFrom:()=>null}),
@@ -29,20 +30,21 @@ function fixture(options={}){
       return {status:()=>options.status||200,url:()=>options.redirectUrl||url,request:()=>({redirectedFrom:()=>options.redirected||null}),headerValue:async key=>headers[key]||null};
     },
     async waitForFunction(){if(options.empty)throw new Error('Empty app shell');},
-    async evaluate(){return {status:200,media:'application/json',data:offline(),...options.service};},
+    async evaluate(){if(options.statusError)throw options.statusError;return {status:200,media:'application/json',data:offline(),...options.service};},
   };
   const context={async route(_pattern,fn){route=fn;},async newPage(){return page;},
-    async close(){state.contextClosed++;}};
+    async close(){state.contextClosed++;if(options.contextCloseError)throw options.contextCloseError;}};
   const chromium={async launch(config){
     state.launches++;assert.equal(config.headless,false);assert.equal(config.channel,'msedge');
     assert.equal(config.env.CLOUDFLARE_API_TOKEN,undefined);assert.equal(config.env.GH_TOKEN,undefined);
     assert.equal(config.ignoreHTTPSErrors,undefined);assert.equal(config.proxy,undefined);assert.equal(config.args,undefined);
     return {async newContext(config){assert.equal(config.userAgent,undefined);assert.equal(config.storageState,undefined);return context;},
-      async close(){state.browserClosed++;}};
+      async close(){state.browserClosed++;if(options.browserCloseError)throw options.browserCloseError;}};
   }};
   const verify=createBrowserReleaseVerifier({chromium,environment:{PATH:'safe-path',CLOUDFLARE_API_TOKEN:'fake-cf',GH_TOKEN:'fake-gh'},
     now:()=>clock,sleep:async ms=>{clock+=ms;},timeoutMs:60000,intervalMs:20000,
-    confirm:async()=>{state.prompts++;if(options.challengeDuringConfirm)emitChallenge();return options.confirmed!==false;}});
+    onDiagnostic:options.onDiagnostic,
+    confirm:async()=>{state.prompts++;if(options.confirmError)throw options.confirmError;if(options.challengeDuringConfirm)emitChallenge();return options.confirmed!==false;}});
   return {state,verify,route:()=>route};
 }
 test('visible installed Edge requires explicit human confirmation and accepts HOME offline',async()=>{
@@ -102,4 +104,60 @@ test('automatic fetch, favicon, image and font challenges are observed before fi
 test('a challenge arriving during human review cannot be hidden by a later normal explicit probe',async()=>{
   const f=fixture({challengeDuringConfirm:true});await assert.rejects(f.verify({origin,sha}),/BROWSER_CHALLENGE_REJECTED/);
   assert.equal(f.state.prompts,1);assert.equal(f.state.gotos,1);assert.equal(f.state.contextClosed,1);
+});
+
+test('first and last observed browser errors keep safe stages and deadline facts without changing retries',async()=>{
+  const events=[];
+  const f=fixture({gotoError:count=>count===1?new TypeError('net::ERR_CONNECTION_CLOSED https://secret.invalid/?token=unsafe'):new SyntaxError('unsafe-header-body-env'),
+    onDiagnostic:value=>events.push(value)});
+  await assert.rejects(f.verify({origin,sha}),error=>{
+    const d=error.browserDiagnostic;
+    assert.equal(d.stage,'navigation');assert.equal(d.deadline_exhausted,true);assert.equal(d.retry_count,3);
+    assert.equal(d.first_failure.original.type,'TypeError');assert.equal(d.first_failure.original.network_code,'ERR_CONNECTION_CLOSED');
+    assert.equal(d.last_failure.original.type,'SyntaxError');assert.equal(d.operator_state,'not_reached');
+    assert.equal(d.after_confirmation,false);return true;
+  });
+  assert.equal(f.state.gotos,3);assert.equal(f.state.prompts,0);
+  assert.doesNotMatch(JSON.stringify(events),/secret\.invalid|unsafe|token=|https:/);
+});
+
+test('an actual post-confirm failure stays distinct from operator rejection or deadline exhaustion',async()=>{
+  const events=[];const f=fixture({onDiagnostic:value=>events.push(value)});
+  // The fixture's normal second inspection is preserved; a synthetic status
+  // observation injects the existing all-response challenge failure path.
+  const challenged=fixture({challengeDuringConfirm:true,onDiagnostic:value=>events.push(value)});
+  await assert.rejects(challenged.verify({origin,sha}),error=>{
+    const d=error.browserDiagnostic;assert.equal(d.operator_state,'confirmed');assert.equal(d.after_confirmation,true);
+    assert.equal(d.deadline_exhausted,false);assert.equal(d.challenge_seen,true);return true;
+  });
+  const rejected=fixture({confirmed:false});
+  await assert.rejects(rejected.verify({origin,sha}),error=>{
+    assert.equal(error.browserDiagnostic.operator_state,'rejected');assert.equal(error.browserDiagnostic.deadline_exhausted,false);return true;});
+  assert.equal(f.state.launches,0);
+});
+
+test('cleanup diagnostics cannot overwrite the first genuine error and observer rejection is contained',async()=>{
+  const events=[];const f=fixture({confirmError:new TypeError('operator-input-secret'),browserCloseError:new Error('cleanup-secret'),
+    onDiagnostic:value=>events.push(value)});
+  await assert.rejects(f.verify({origin,sha}),error=>{
+    assert.equal(error.browserDiagnostic.stage,'operator-confirm');assert.equal(error.browserDiagnostic.original.type,'TypeError');return true;});
+  assert.ok(events.some(v=>v.kind==='cleanup-error'&&v.stage==='browser-close'));
+  assert.doesNotMatch(JSON.stringify(events),/input-secret|cleanup-secret/);
+  for(const onDiagnostic of [()=>{throw new Error('observer-secret');},()=>Promise.reject(new Error('observer-secret'))]){
+    const success=fixture({onDiagnostic});const result=await success.verify({origin,sha});
+    assert.equal(result.verified,true);assert.equal(result.diagnostic_delivery_failed,true);
+    assert.equal(success.state.gotos,2);assert.equal(success.state.prompts,1);
+  }
+});
+
+test('safe diagnostic formatters reject arbitrary codes, getters, raw error reports and input fields',()=>{
+  const error=new Error('synthetic-token query body env');error.code='BROWSER_synthetic-token';
+  // Node's lazy stack accessor is intentionally not invoked by the formatter.
+  Object.defineProperty(error,'stack',{value:'synthetic-token\nat cloudflare/browser-release.mjs:200:7'});
+  const value=safeBrowserDiagnostic({kind:'failure',stage:'navigation',original:error,code:error.code,
+    first_failure:{stage:'navigation',original:error},url:'https://secret.invalid',body:'secret',
+    get observed(){throw new Error('getter-must-not-run');}});
+  assert.deepEqual(safeOriginalError(error).project_frame,{file:'cloudflare/browser-release.mjs',line:200,column:7});
+  const serialized=JSON.stringify(value);assert.doesNotMatch(serialized,/synthetic|secret|https:|input|body|env/);
+  assert.equal(value.original.code,'UNCLASSIFIED');assert.equal(value.original.message_saved,false);
 });
