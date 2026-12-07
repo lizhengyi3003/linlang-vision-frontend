@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import {
   Activity, ArrowRight, Bot, ClipboardList, Clock3, ContactRound, LayoutDashboard,
   LogOut, PanelLeftClose, PanelLeftOpen, ScanFace, ShieldCheck, Siren, UserRound,
@@ -14,6 +14,15 @@ import Records from './Records.vue'
 import Alerts from './Alerts.vue'
 import Assistant from './Assistant.vue'
 import Administration from './Administration.vue'
+import Home from './Home.vue'
+import FeatureUnavailable from './FeatureUnavailable.vue'
+import SystemFooter from './SystemFooter.vue'
+import packageInfo from '../package.json'
+import { parseHomeHash, resolveHomeRoute } from './homeRoutes'
+import type { HomeCountsSummary, HomeEntry } from './homeTypes'
+import { cancelHomeNavigation, completeHomeNavigationStop, confirmHomeNavigation, createHomeNavigation,
+  failHomeHistory, invalidateHomeNavigation, requestHomeNavigation } from './homeNavigation'
+import type { NavigationContext, NavigationLocation, NavigationTransition } from './homeNavigation'
 
 const user = ref<User | null>(null)
 const initializing = ref(true)
@@ -21,12 +30,14 @@ const loginError = ref('')
 const username = ref('')
 const password = ref('')
 const signingIn = ref(false)
-const page = ref(location.hash.slice(1) || 'dashboard')
+const initialRoute = parseHomeHash(location.hash)
+const navState = shallowRef(createHomeNavigation(initialRoute.ok ? initialRoute.hash : location.hash))
 const collapsed = ref(false)
 const clock = ref(Date.now() / 1000)
 const camera = ref<Camera | null>(null)
 const counts = ref<Counts>({ pending: 0, confirmed: 0, dismissed: 0 })
 const countsReady = ref(false)
+const countsSummary = shallowRef<HomeCountsSummary>({ state: 'not_requested' })
 const control = useCamera()
 const identityVersion = ref(0)
 const realtimeFresh = computed(() => businessReady.value && connection.visible && connection.lastEventAt > 0 && clock.value * 1000 - connection.lastEventAt < 15000)
@@ -35,10 +46,17 @@ let eventsStartedAt = 0
 let tick: number | undefined
 let stopMonitoring: (() => void) | undefined
 let authorityEpoch = 0
-let meRequest: Promise<void> | undefined
-let meController: AbortController | undefined
+interface RequestToken { actor: string | null; epoch: number; generation: number; identity: number }
+interface MeFlight { token: RequestToken; controller: AbortController; promise: Promise<void> }
+let meFlight: MeFlight | undefined
+let snapshotFlight: { token: RequestToken; promise: Promise<void> } | undefined
 let disposed = false
+let captureEpoch = 0
+let ownStopIntent: number | undefined
+let historySession = 'home-' + Date.now() + '-' + Math.random().toString(36).slice(2)
+const historyKey = '__linlangNavigation'
 const navigation = [
+  { id: 'home', label: '业务首页', icon: LayoutDashboard, grades: [] },
   { id: 'dashboard', label: '实时总览', icon: LayoutDashboard, grades: ['camera.read'] },
   { id: 'records', label: '识别档案', icon: ContactRound, grades: ['subjects.read'] },
   { id: 'alerts', label: '告警复核', icon: Siren, grades: ['alerts.read'] },
@@ -46,16 +64,108 @@ const navigation = [
   { id: 'administration', label: '账号与权限', icon: ShieldCheck, grades: ['accounts.manage', 'roles.manage'] },
   { id: 'audit', label: '审计日志', icon: ClipboardList, grades: ['audit.read'] },
 ]
-const visible = computed(() => navigation.filter(item => item.grades.some(can)))
-const current = computed(() => visible.value.find(item => item.id === page.value) ?? visible.value[0])
+const visible = computed(() => navigation.filter(item => item.id === 'home' || item.grades.some(can)))
+const routeContext = computed(() => ({ user: user.value,
+  authenticated: connection.auth === 'authenticated' && !connection.locked,
+  service: connection.phase, revalidating: connection.revalidating }))
+const route = computed(() => resolveHomeRoute(navState.value.accepted.hash, routeContext.value))
+const current = computed(() => { const resolved = route.value; return resolved.ok ? navigation.find(item => item.id === resolved.route.id) : undefined })
+const page = computed(() => route.value.ok && route.value.state === 'available' ? route.value.route.id : null)
+const homeRoute = computed(() => route.value.ok && route.value.route.id === 'home')
+const navigationBusy = computed(() => !!navState.value.pending || !!navState.value.traversal)
+const homeCounts = computed<HomeCountsSummary>(() => {
+  if (!can('alerts.read')) return { state: 'forbidden' }
+  const value = countsSummary.value
+  if ((value.state === 'ready' || value.state === 'stale') && value.accountId === user.value?.id) {
+    return businessReady.value && !connection.revalidating ? value : { ...value, state: 'stale' }
+  }
+  return value
+})
 const authLabel = computed(() => connection.locked ? '本机已锁定' : connection.revalidating ? '正在重新核验会话权限' : connection.auth === 'forbidden' ? '账号访问被拒绝' : connection.auth === 'unknown' ? '登录状态尚未确认' : '')
 function can(key: string) { return user.value?.permissions.includes(key) ?? false }
-function navigate(target: string) { location.hash = target; page.value = target; if (!businessReady.value) void probeStatus() }
-function onHash() { page.value = location.hash.slice(1) }
+function requestToken(): RequestToken {
+  return { actor: user.value?.id ?? null, epoch: authorityEpoch, generation: connection.generation, identity: identityVersion.value }
+}
+function owns(token: RequestToken) {
+  return !disposed && token.actor === (user.value?.id ?? null) && token.epoch === authorityEpoch
+    && token.generation === connection.generation && token.identity === identityVersion.value
+}
+function canApply(token: RequestToken) { return owns(token) && businessReady.value && !connection.revalidating }
+function navigationContext(): NavigationContext {
+  return { authority: JSON.stringify([user.value?.id, user.value?.permissions, identityVersion.value, authorityEpoch,
+    connection.generation, connection.auth, connection.phase, connection.locked, connection.revalidating]),
+    capture: captureEpoch, active: control.active.value || control.opening.value,
+    homeAllowed: resolveHomeRoute('#home', routeContext.value).ok && connection.auth === 'authenticated'
+      && !connection.locked && !connection.revalidating }
+}
+function writeHistory(mode: 'push' | 'replace', target: NavigationLocation, restart: boolean) {
+  if (restart) historySession += ':' + navState.value.sequence
+  const history: Partial<History> | undefined = window.history
+  const write = mode === 'push' ? history?.pushState : history?.replaceState
+  if (history && write) {
+    const previous = history.state && typeof history.state === 'object' ? history.state : {}
+    write.call(history, { ...previous,
+      [historyKey]: { session: historySession, hash: target.hash, position: target.position } }, '', target.hash)
+  } else if (location.hash !== target.hash) location.hash = target.hash
+}
+function browserLocation(): NavigationLocation {
+  const marker = window.history?.state?.[historyKey]
+  const parsed = parseHomeHash(location.hash)
+  return { hash: parsed.ok ? parsed.hash : location.hash, position: marker?.session === historySession && marker.hash === location.hash
+    && Number.isSafeInteger(marker.position) && marker.position >= 0 ? marker.position : null }
+}
+function applyNavigation(transition: NavigationTransition) {
+  navState.value = transition.state
+  for (const effect of transition.effects) {
+    if (effect.type === 'write') {
+      try { writeHistory(effect.mode, effect.location, effect.restart) }
+      catch {
+        // A denied URL write also makes cursor arithmetic untrustworthy.
+        navState.value = { ...navState.value, accepted: { ...navState.value.accepted, position: null },
+          browser: { hash: location.hash, position: null }, pending: null, traversal: null,
+          notice: '浏览器未允许同步地址，页面选择以当前内容为准；历史位置尚未确认。' }
+      }
+    } else if (effect.type === 'go') {
+      try {
+        if (!window.history?.go) throw new Error('History unavailable')
+        window.history.go(effect.delta)
+      } catch { applyNavigation(failHomeHistory(navState.value, '历史位置无法恢复，已保留当前页面地址。')) }
+    } else {
+      const id = effect.intentId
+      if (navState.value.pending?.id !== id || navState.value.pending.phase !== 'stopping') continue
+      ownStopIntent = id
+      try { control.stop() }
+      catch {
+        applyNavigation(invalidateHomeNavigation(navState.value, '未能确认采集已停止，未返回首页；请检查设备状态。'))
+        continue
+      } finally { ownStopIntent = undefined }
+      applyNavigation(completeHomeNavigationStop(navState.value, id, navigationContext()))
+    }
+  }
+}
+function navigate(target: string) {
+  const hash = target.startsWith('#') ? target : '#' + target
+  const parsed = parseHomeHash(hash)
+  applyNavigation(requestHomeNavigation(navState.value, { hash: parsed.ok ? parsed.hash : hash, position: null }, 'push', navigationContext()))
+}
+function onHash() { applyNavigation(requestHomeNavigation(navState.value, browserLocation(), 'traverse', navigationContext())) }
+function confirmNavigation(id: number) { applyNavigation(confirmHomeNavigation(navState.value, id, navigationContext())) }
+function cancelNavigation(id: number) { applyNavigation(cancelHomeNavigation(navState.value, id)) }
+function explain(entry: HomeEntry) { navigate(entry.hash) }
+function cancelNavigationContext() { applyNavigation(invalidateHomeNavigation(navState.value, '会话、权限或采集已变化，请重新选择页面。')) }
+function clearPrivate() {
+  camera.value = null; countsReady.value = false; counts.value = { pending: 0, confirmed: 0, dismissed: 0 }
+  countsSummary.value = { state: 'not_requested' }; snapshotFlight = undefined
+}
+function abandonMe() { const old = meFlight; meFlight = undefined; old?.controller.abort() }
+function validUser(value: User) {
+  return value && typeof value.id === 'string' && value.id.length > 0 && typeof value.username === 'string'
+    && Array.isArray(value.permissions) && value.permissions.every(key => typeof key === 'string')
+}
 function validCounts(value: unknown): value is Counts {
   return !!value && typeof value === 'object' && ['pending', 'confirmed', 'dismissed'].every(key => {
     const count = (value as Record<string, unknown>)[key]
-    return typeof count === 'number' && Number.isFinite(count) && count >= 0
+    return typeof count === 'number' && Number.isSafeInteger(count) && count >= 0
   })
 }
 function validCamera(value: unknown): value is Camera {
@@ -67,89 +177,120 @@ function validCamera(value: unknown): value is Camera {
       && (item.score === undefined || (typeof item.score === 'number' && Number.isFinite(item.score)))
       && (item.box === undefined || (Array.isArray(item.box) && item.box.length === 4 && item.box.every(Number.isFinite))))))
 }
-async function refreshSnapshot() {
-  const generation = connection.generation
-  await Promise.allSettled([
+function refreshSnapshot(): Promise<void> {
+  if (!user.value || !businessReady.value || connection.revalidating) return Promise.resolve()
+  if (snapshotFlight && owns(snapshotFlight.token)) return snapshotFlight.promise
+  const token = requestToken()
+  const flight = { token, promise: Promise.resolve() }
+  snapshotFlight = flight
+  flight.promise = Promise.allSettled([
     ...(can('camera.read') ? [api<unknown>('/api/camera').then(value => {
-      if (generation === connection.generation && businessReady.value && validCamera(value)) camera.value = value
+      if (canApply(token) && can('camera.read') && validCamera(value)) camera.value = value
     })] : []),
     ...(can('alerts.read') ? [api<unknown>('/api/alerts/counts').then(value => {
-      if (generation === connection.generation && businessReady.value && validCounts(value)) { counts.value = value; countsReady.value = true }
+      if (!canApply(token) || !can('alerts.read')) return
+      if (!validCounts(value)) throw new Error('告警汇总响应格式无效')
+      acceptCounts(value, token)
+    }).catch(() => {
+      if (!canApply(token) || !can('alerts.read')) return
+      const previous = countsSummary.value
+      countsSummary.value = (previous.state === 'ready' || previous.state === 'stale') && previous.accountId === token.actor
+        ? { ...previous, state: 'stale', detail: '汇总刷新失败，保留上次成功数据。' } : { state: 'unknown', detail: '汇总尚未成功读取。' }
     })] : []),
-  ])
+  ]).then(() => undefined).finally(() => { if (snapshotFlight === flight) snapshotFlight = undefined })
+  return flight.promise
+}
+function acceptCounts(value: Counts, token: RequestToken) {
+  if (!canApply(token) || !can('alerts.read') || !token.actor) return
+  counts.value = { ...value }; countsReady.value = true
+  countsSummary.value = { state: 'ready', value: { ...value }, accountId: token.actor, receivedAt: Date.now() / 1000 }
 }
 function closeEvents(stopCapture = false) {
   events?.close(); events = undefined; connection.lastEventAt = 0; eventsStartedAt = 0
   if (stopCapture) control.stop()
 }
 function reset() {
-  authorityEpoch += 1; meController?.abort(); invalidateRequests(); closeEvents(true)
-  user.value = null; camera.value = null; countsReady.value = false; counts.value = { pending: 0, confirmed: 0, dismissed: 0 }
+  authorityEpoch += 1; abandonMe(); invalidateRequests(); closeEvents(true)
+  user.value = null; clearPrivate(); cancelNavigationContext()
+  connection.revalidating = false; initializing.value = false
   identityVersion.value += 1
 }
 const removeUnauthorized = onUnauthorized(() => { reset(); setAuthentication('anonymous'); loginError.value = '登录已失效，请重新登录' })
 function bindEvents() {
   if (events || !businessReady.value || !connection.visible || !user.value) return
   if (!can('camera.read')) camera.value = null
-  if (!can('alerts.read')) counts.value = { pending: 0, confirmed: 0, dismissed: 0 }
+  if (!can('alerts.read')) { countsReady.value = false; counts.value = { pending: 0, confirmed: 0, dismissed: 0 }; countsSummary.value = { state: 'forbidden' } }
   if (!can('camera.publish')) control.stop()
   if (!can('camera.read') && !can('alerts.read')) return
-  let generation = connection.generation
+  const token = requestToken()
   const source = new EventSource('/api/events/live')
   events = source
   eventsStartedAt = Date.now()
   source.onmessage = event => {
-    if (source !== events || generation !== connection.generation || !businessReady.value) return
+    if (source !== events || !canApply(token) || !connection.visible) return
     try {
       const data = JSON.parse(event.data) as { camera?: Camera; counts?: Counts }
       if (!data || typeof data !== 'object' || Array.isArray(data) || (!data.camera && !data.counts)
           || (data.camera && !validCamera(data.camera)) || (data.counts && !validCounts(data.counts))) throw new Error('Invalid event')
-      if (data.camera) camera.value = data.camera
-      if (data.counts) { counts.value = data.counts; countsReady.value = true }
+      if (data.camera && can('camera.read')) camera.value = data.camera
+      if (data.counts && can('alerts.read')) acceptCounts(data.counts, token)
       connection.lastEventAt = Date.now()
     } catch {
       closeEvents(true); connection.notice = '实时状态格式异常，采集已停止；请重新检测后手动开启。'; void probeStatus()
     }
   }
   source.onerror = () => {
-    if (source !== events) return
+    if (source !== events || !canApply(token)) return
     closeEvents(true)
     connection.notice = '实时连接已中断；采集已停止，恢复后请手动开启。'
     void probeStatus()
   }
   source.addEventListener('revoked', () => {
-    if (source !== events) return
+    if (source !== events || !canApply(token)) return
     closeEvents(true); setAuthentication('unknown'); void refreshUser()
   })
 }
 async function refreshUser() {
-  if (meRequest) return meRequest
+  if (signingIn.value) return
+  if (meFlight && owns(meFlight.token) && !meFlight.controller.signal.aborted) return meFlight.promise
+  abandonMe()
   if (disposed || connection.locked || !connection.visible || connection.phase !== 'ready') { initializing.value = false; return }
-  const epoch = authorityEpoch
-  let generation = connection.generation
   const controller = new AbortController()
-  meController = controller
-  meRequest = (async () => {
+  const flight: MeFlight = { token: requestToken(), controller, promise: Promise.resolve() }
+  meFlight = flight
+  const currentRequest = () => meFlight === flight && !controller.signal.aborted && owns(flight.token)
+  flight.promise = (async () => {
     try {
       const value = await api<User>('/api/me', { bypassGate: true, signal: controller.signal })
-      if (disposed || controller.signal.aborted || epoch !== authorityEpoch || generation !== connection.generation || connection.phase !== 'ready') return
-      if (!value || typeof value.id !== 'string' || !Array.isArray(value.permissions)) throw new Error('账号响应格式无效')
+      if (!currentRequest() || connection.phase !== 'ready' || connection.locked || !connection.visible) return
+      if (!validUser(value)) throw new Error('账号响应格式无效')
       const recovering = connection.auth !== 'authenticated' || connection.revalidating
       const changed = !!user.value && JSON.stringify(user.value) !== JSON.stringify(value)
-      if (changed) { invalidateRequests(); generation = connection.generation; closeEvents(true); identityVersion.value += 1 }
+      if (!user.value || changed) {
+        authorityEpoch += 1; invalidateRequests(); closeEvents(changed); clearPrivate(); cancelNavigationContext(); identityVersion.value += 1
+      }
       connection.revalidating = false
       user.value = value; setAuthentication('authenticated'); loginError.value = ''
+      flight.token = requestToken()
       if (recovering || changed) connection.refreshVersion += 1
       if (!events) { await nextTick(); await refreshSnapshot(); await settlePageReads() }
-      if (!disposed && !controller.signal.aborted && epoch === authorityEpoch && generation === connection.generation) bindEvents()
+      if (currentRequest()) bindEvents()
     } catch (error) {
-      if (disposed || controller.signal.aborted || epoch !== authorityEpoch) return
+      if (!currentRequest()) return
       closeEvents(true)
       if (error instanceof ApiError && error.status === 401) { reset(); setAuthentication('anonymous') }
-      else { setAuthentication(error instanceof ApiError && error.status === 403 ? 'forbidden' : 'unknown'); loginError.value = errorText(error) }
-    } finally { initializing.value = false; if (meController === controller) { meController = undefined; connection.revalidating = false }; meRequest = undefined }
+      else {
+        setAuthentication(error instanceof ApiError && error.status === 403 ? 'forbidden' : 'unknown'); loginError.value = errorText(error)
+        if (meFlight === flight) flight.token = requestToken()
+      }
+    } finally {
+      if (meFlight === flight) {
+        meFlight = undefined
+        if (owns(flight.token)) { initializing.value = false; connection.revalidating = false }
+      }
+    }
   })()
-  return meRequest
+  return flight.promise
 }
 async function recheck() {
   await probeStatus()
@@ -158,40 +299,59 @@ async function login() {
   if (signingIn.value) return
   signingIn.value = true; loginError.value = ''; connection.notice = ''
   const epoch = ++authorityEpoch
-  meController?.abort()
+  abandonMe(); cancelNavigationContext()
+  let token = requestToken()
   try {
     if (connection.phase !== 'ready') await probeStatus()
+    if (!owns(token)) return
     if (connection.phase !== 'ready') throw new ApiError(0, serviceMessage.value, 'SERVICE_UNCONFIRMED', 'unavailable')
     const value = await api<User>('/api/login', { ...json('POST', { username: username.value.trim(), password: password.value }), bypassGate: true })
-    if (disposed || epoch !== authorityEpoch) return
-    if (!value || !Array.isArray(value.permissions)) throw new Error('账号响应格式无效')
-    invalidateRequests(); user.value = value; connection.revalidating = false; setLocalLock(false); setAuthentication('authenticated')
+    if (!owns(token)) return
+    if (!validUser(value)) throw new Error('账号响应格式无效')
+    invalidateRequests(); closeEvents(true); clearPrivate(); user.value = value; connection.revalidating = false; setLocalLock(false); setAuthentication('authenticated')
     identityVersion.value += 1; connection.refreshVersion += 1
-    if (!current.value || !visible.value.some(item => item.id === page.value)) navigate(current.value?.id ?? '')
+    token = requestToken()
     await nextTick(); await refreshSnapshot(); await settlePageReads()
-    if (!disposed && epoch === authorityEpoch) bindEvents()
+    if (owns(token)) bindEvents()
   } catch (error) {
-    if (epoch === authorityEpoch) { loginError.value = errorText(error); if (error instanceof ApiError && error.status === 403) setAuthentication('forbidden') }
-  } finally { if (epoch === authorityEpoch) { password.value = ''; signingIn.value = false }; initializing.value = false }
+    if (owns(token)) { loginError.value = errorText(error); if (error instanceof ApiError && error.status === 403) setAuthentication('forbidden') }
+  } finally { if (epoch === authorityEpoch) { password.value = ''; signingIn.value = false; initializing.value = false } }
 }
 async function logout() {
   const reachable = connection.phase === 'ready'
   setLocalLock(true); reset(); connection.revalidating = false; setAuthentication('unknown'); password.value = ''; signingIn.value = false
   loginError.value = '本机已清屏并锁定，尚未确认服务端注销。'
   if (!reachable) return
-  const epoch = authorityEpoch
+  const token = requestToken()
   try {
     await api('/api/logout', { method: 'POST', bypassGate: true })
-    if (epoch === authorityEpoch) { setAuthentication('anonymous'); loginError.value = '已退出登录。' }
+    if (owns(token)) { setAuthentication('anonymous'); loginError.value = '已退出登录。' }
   } catch (error) {
-    if (epoch !== authorityEpoch) return
+    if (!owns(token)) return
     if (error instanceof ApiError && error.status === 401) { setAuthentication('anonymous'); loginError.value = '服务端会话已失效，本机已锁定。' }
     else loginError.value = '本机已清屏并锁定，但服务端注销未确认。恢复后请重新登录。'
   }
 }
 watch(() => [connection.phase, connection.auth, connection.visible], () => {
-  if (!businessReady.value) { closeEvents(true); if (connection.phase !== 'ready') meController?.abort() }
+  if (!businessReady.value) { closeEvents(true); if (connection.phase !== 'ready') { abandonMe(); initializing.value = false } }
   else if (!connection.visible) closeEvents()
+}, { flush: 'sync' })
+watch(() => navigationContext().authority, cancelNavigationContext, { flush: 'sync' })
+watch(() => [control.active.value, control.opening.value, control.activeDeviceId.value], () => {
+  captureEpoch += 1
+  if (ownStopIntent === undefined) cancelNavigationContext()
+}, { flush: 'sync' })
+watch(() => [user.value?.id, connection.auth === 'forbidden', connection.locked, can('alerts.read'), can('camera.read')], () => {
+  if (connection.locked || connection.auth === 'forbidden' || !user.value) clearPrivate()
+  else {
+    if (countsSummary.value.state === 'ready' || countsSummary.value.state === 'stale') {
+      if (countsSummary.value.accountId !== user.value.id || !can('alerts.read')) {
+        countsSummary.value = { state: can('alerts.read') ? 'not_requested' : 'forbidden' }
+        countsReady.value = false; counts.value = { pending: 0, confirmed: 0, dismissed: 0 }
+      }
+    }
+    if (!can('camera.read')) camera.value = null
+  }
 }, { flush: 'sync' })
 watch(() => connection.probeVersion, () => {
   initializing.value = false
@@ -199,7 +359,9 @@ watch(() => connection.probeVersion, () => {
 })
 watch(() => connection.visible, async value => {
   if (!value) return
+  const token = requestToken()
   await probeStatus()
+  if (!owns(token) || !connection.visible) return
   if (connection.phase === 'ready' && !connection.locked && connection.auth !== 'anonymous') await refreshUser()
   else connection.revalidating = false
 })
@@ -212,10 +374,12 @@ onMounted(() => {
     }
   }, 1000)
   window.addEventListener('hashchange', onHash)
+  window.addEventListener('popstate', onHash)
+  try { writeHistory('replace', navState.value.accepted, false) } catch { /* navigation remains fail-closed */ }
 })
 onBeforeUnmount(() => {
-  disposed = true; authorityEpoch += 1; meController?.abort(); closeEvents(true)
-  stopMonitoring?.(); removeUnauthorized(); window.clearInterval(tick); window.removeEventListener('hashchange', onHash)
+  disposed = true; authorityEpoch += 1; abandonMe(); closeEvents(true)
+  stopMonitoring?.(); removeUnauthorized(); window.clearInterval(tick); window.removeEventListener('hashchange', onHash); window.removeEventListener('popstate', onHash)
 })
 </script>
 
@@ -254,7 +418,7 @@ onBeforeUnmount(() => {
       </div>
       <nav aria-label="主菜单">
         <button v-for="item in visible" :key="item.id" :title="item.label" type="button"
-          :class="{ selected: current?.id === item.id }" :aria-current="current?.id === item.id ? 'page' : undefined"
+          :class="{ selected: current?.id === item.id }" :aria-current="current?.id === item.id ? 'page' : undefined" :disabled="navigationBusy"
           @click="navigate(item.id)">
           <component :is="item.icon" :size="18" /><span>{{ item.label }}</span>
           <b v-if="item.id === 'alerts' && counts.pending && realtimeFresh">{{ counts.pending }}</b>
@@ -286,22 +450,38 @@ onBeforeUnmount(() => {
           <button class="button" type="button" :disabled="connection.probing" @click="recheck">重新检测</button>
           <button v-if="connection.notice && businessReady" class="text-button" type="button" @click="connection.notice = ''">关闭提示</button>
         </section>
+        <p v-if="navState.notice" class="feedback" role="status">{{ navState.notice }}</p>
+        <section v-if="navState.pending?.phase === 'prompt'" class="card navigation-confirm" role="dialog" aria-modal="true" aria-labelledby="leave-capture-title">
+          <h2 id="leave-capture-title">停止采集并返回业务首页？</h2>
+          <p>当前摄像头采集或设备授权仍在进行。确认将释放设备；之后需要手动重新开启。</p>
+          <div><button class="button" type="button" @click="cancelNavigation(navState.pending.id)">取消，保留采集</button>
+            <button class="button primary" type="button" @click="confirmNavigation(navState.pending.id)">停止采集并返回</button></div>
+        </section>
         <div class="service-content" :class="{ 'is-unverified': !businessReady || connection.revalidating }">
         <div v-if="!businessReady || connection.revalidating" class="service-cover"><strong>{{ authLabel || '服务暂不可用' }}</strong><p>下方为上次已加载内容，尚未确认有效；恢复后将核验权限并刷新。</p><button class="button" type="button" @click="recheck">重新检测</button></div>
-        <div :inert="!businessReady || connection.revalidating" :aria-hidden="!businessReady || connection.revalidating">
-        <Dashboard :key="'dashboard:' + identityVersion" :live-fresh="realtimeFresh" v-if="current?.id === 'dashboard'" :camera="camera" :counts="can('alerts.read') ? counts : null"
+        <div :inert="!businessReady || connection.revalidating || navigationBusy" :aria-hidden="!businessReady || connection.revalidating || navigationBusy">
+        <Home v-if="homeRoute" :user="user" :authenticated="routeContext.authenticated" :service="connection.phase"
+          :revalidating="connection.revalidating" :counts="homeCounts" :allow-summary-refresh="false" @navigate="navigate" @explain="explain" />
+        <Dashboard :key="'dashboard:' + identityVersion" :live-fresh="realtimeFresh" v-else-if="page === 'dashboard'" :camera="camera" :counts="can('alerts.read') && countsReady ? counts : null"
           :can-publish="can('camera.publish')" :can-enroll="can('subjects.read') && can('subjects.write')"
           :control="control" @open-alerts="navigate('alerts')" />
-        <Records :key="'records:' + identityVersion" v-else-if="current?.id === 'records'" :editable="can('subjects.write')" />
-        <Alerts :key="'alerts:' + identityVersion + ':' + connection.refreshVersion" v-else-if="current?.id === 'alerts' && countsReady" :counts="counts" :can-review="can('alerts.review')" />
-        <div v-else-if="current?.id === 'alerts'" class="card empty" role="status">告警汇总尚未加载或暂不可用，正在核对状态。</div>
-        <Assistant :key="'assistant:' + identityVersion" v-else-if="current?.id === 'assistant'" :can-attach="can('subjects.read')"
+        <Records :key="'records:' + identityVersion" v-else-if="page === 'records'" :editable="can('subjects.write')" />
+        <Alerts :key="'alerts:' + identityVersion + ':' + connection.refreshVersion" v-else-if="page === 'alerts' && countsReady" :counts="counts" :can-review="can('alerts.review')" />
+        <div v-else-if="page === 'alerts'" class="card empty" role="status">告警汇总尚未加载或暂不可用，正在核对状态。</div>
+        <Assistant :key="'assistant:' + identityVersion" v-else-if="page === 'assistant'" :can-attach="can('subjects.read')"
           :can-capture="can('camera.read')" :camera-state="camera?.state" :preferred-mode="camera?.mode" />
-        <Administration :key="'admin:' + identityVersion + ':' + connection.refreshVersion" v-else-if="current?.id === 'administration' || current?.id === 'audit'"
-          :audit="current.id === 'audit'" :can-accounts="can('accounts.manage')" :can-roles="can('roles.manage')" :current-user-id="user.id" />
-        <div v-else class="empty card">当前账号尚未分配工作台权限</div>
+        <Administration :key="'admin:' + identityVersion + ':' + connection.refreshVersion" v-else-if="page === 'administration' || page === 'audit'"
+          :audit="page === 'audit'" :can-accounts="can('accounts.manage')" :can-roles="can('roles.manage')" :current-user-id="user.id" />
+        <FeatureUnavailable v-else :title="current?.label ?? '页面不可用'" :state="route.ok && route.state !== 'available' ? route.state : 'unavailable'"
+          :reason="route.ok ? route.reason : route.message" @back="navigate('home')" />
       </div></div>
+        <SystemFooter :version="packageInfo.version" :management="page === 'administration' || page === 'audit'" />
       </main>
     </div>
   </div>
 </template>
+
+<style scoped>
+.navigation-confirm { display: grid; gap: 14px; padding: 22px; margin-bottom: 18px; }
+.navigation-confirm > div { display: flex; flex-wrap: wrap; gap: 12px; }
+</style>

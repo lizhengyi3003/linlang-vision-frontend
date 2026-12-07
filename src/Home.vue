@@ -13,7 +13,8 @@ const props = withDefaults(defineProps<{
   revalidating?: boolean
   counts?: HomeCountsSummary
   recent?: HomeRecentSummary
-}>(), { authenticated: false, service: 'unknown', revalidating: false })
+  allowSummaryRefresh?: boolean
+}>(), { authenticated: false, service: 'unknown', revalidating: false, allowSummaryRefresh: true })
 const emit = defineEmits<{
   navigate: [hash: string]
   explain: [entry: HomeEntry]
@@ -98,7 +99,7 @@ function explain(entry: HomeEntry) {
   if (current && (current.state === 'unsupported' || current.state === 'blocked')) emit('explain', current)
 }
 function refreshSummary() {
-  if (canReadAlerts.value && props.service === 'ready') emit('refreshSummary')
+  if (props.allowSummaryRefresh && canReadAlerts.value && props.service === 'ready') emit('refreshSummary')
 }
 function openAlerts() {
   const entry = entries.value.find(item => item.id === 'alerts')
@@ -142,7 +143,7 @@ function openAlerts() {
       </section>
       <section v-if="canReadAlerts" class="home-group" aria-labelledby="home-summary-heading">
         <div class="home-summary-head"><h2 id="home-summary-heading">候选告警摘要</h2>
-          <button class="button" type="button" :disabled="service !== 'ready'" @click="refreshSummary">刷新摘要</button>
+          <button v-if="allowSummaryRefresh" class="button" type="button" :disabled="service !== 'ready'" @click="refreshSummary">刷新摘要</button>
         </div>
         <p class="home-muted">以下为现有候选告警复核信息，不代表四来源任务或人流统计。</p>
         <div class="home-summary-grid">
