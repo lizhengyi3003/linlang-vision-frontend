@@ -1,7 +1,7 @@
 import test,{after} from 'node:test';
 import assert from 'node:assert/strict';
 import {createBrowserReleaseVerifier,safeOriginalError,safeBrowserDiagnostic} from './browser-release.mjs';
-import {requireCleanRelease,promoteLocal} from './promote.mjs';
+import {requireCleanRelease,promoteLocal,confirmVisibleRelease} from './promote.mjs';
 const originalFetch=globalThis.fetch;
 globalThis.fetch=()=>{throw new Error('REAL_NETWORK_FORBIDDEN');};
 after(()=>{globalThis.fetch=originalFetch;});
@@ -44,7 +44,9 @@ function fixture(options={}){
   const verify=createBrowserReleaseVerifier({chromium,environment:{PATH:'safe-path',CLOUDFLARE_API_TOKEN:'fake-cf',GH_TOKEN:'fake-gh'},
     now:()=>clock,sleep:async ms=>{clock+=ms;},timeoutMs:60000,intervalMs:20000,
     onDiagnostic:options.onDiagnostic,
-    confirm:async()=>{state.prompts++;if(options.confirmError)throw options.confirmError;if(options.challengeDuringConfirm)emitChallenge();return options.confirmed!==false;}});
+    getOperatorState:options.getOperatorState,
+    confirm:async()=>{state.prompts++;if(options.confirmError)throw options.confirmError;if(options.challengeDuringConfirm)emitChallenge();
+      return options.confirm?options.confirm():options.confirmed!==false;}});
   return {state,verify,route:()=>route};
 }
 test('visible installed Edge requires explicit human confirmation and accepts HOME offline',async()=>{
@@ -160,4 +162,59 @@ test('safe diagnostic formatters reject arbitrary codes, getters, raw error repo
   assert.deepEqual(safeOriginalError(error).project_frame,{file:'cloudflare/browser-release.mjs',line:200,column:7});
   const serialized=JSON.stringify(value);assert.doesNotMatch(serialized,/synthetic|secret|https:|input|body|env/);
   assert.equal(value.original.code,'UNCLASSIFIED');assert.equal(value.original.message_saved,false);
+});
+
+test('P2-2 browser release validation rejects boxed and coercible values without executing hooks',()=>{
+  let hooks=0;const boxed=new String(sha);boxed.toJSON=()=>{hooks++;return {token:'synthetic-browser-secret'};};
+  const hostile={get [Symbol.toPrimitive](){hooks++;throw new Error('synthetic-coercion-secret');}};
+  assert.doesNotThrow(()=>{
+    for(const release of [boxed,hostile,Symbol('synthetic-symbol-secret'),
+      {get toString(){hooks++;throw new Error('synthetic-toString-secret');}},
+      {get toJSON(){hooks++;throw new Error('synthetic-toJSON-secret');}}]){
+      const clean=safeBrowserDiagnostic({release,kind:'failure',stage:'navigation'});
+      assert.equal(clean.release,undefined);assert.doesNotMatch(JSON.stringify(clean),/synthetic-/);
+    }
+  });assert.equal(hooks,0);
+});
+
+test('P2-4 actual helper abort reaches browser diagnosis as input_timeout before the overall deadline',async()=>{
+  let actual='not_reached';const states=[],keepAlive=setTimeout(()=>{},50);
+  const f=fixture({getOperatorState:()=>actual,confirm:()=>confirmVisibleRelease({release:sha,timeoutMs:2,input:{},output:{},
+    observe:value=>{actual=value;states.push(value);},terminalFactory:()=>({close:()=>{},question:async(_,{signal})=>
+      new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(new TypeError('synthetic-abort-secret')),{once:true}))})})});
+  try{await assert.rejects(f.verify({origin,sha}),error=>{
+    assert.equal(error.browserDiagnostic.operator_state,'input_timeout');assert.equal(error.browserDiagnostic.deadline_exhausted,false);
+    assert.equal(error.browserDiagnostic.original.type,'TypeError');assert.equal(error.browserDiagnostic.after_confirmation,false);return true;});
+    assert.deepEqual(states,['prompted','input_timeout']);assert.equal(f.state.prompts,1);assert.equal(f.state.gotos,1);
+  }finally{clearTimeout(keepAlive);}
+});
+
+test('P2-4 helper bridge keeps ordinary input failures, rejections and confirmed post-check failures distinct',async()=>{
+  for(const kind of ['input_failed','rejected','confirmed']){
+    let actual='not_reached';const states=[];
+    const f=fixture({getOperatorState:()=>actual,challengeDuringConfirm:kind==='confirmed',
+      confirm:()=>confirmVisibleRelease({release:sha,timeoutMs:100,input:{},output:{},observe:value=>{actual=value;states.push(value);},
+        terminalFactory:()=>({close:()=>{},question:async()=>{
+          if(kind==='input_failed'){const error=new Error('synthetic-input-secret');error.name='AbortError';throw error;}
+          return kind==='rejected'?'NO':'CONFIRM '+sha;}})})});
+    await assert.rejects(f.verify({origin,sha}),error=>{
+      assert.equal(error.browserDiagnostic.operator_state,kind);assert.equal(error.browserDiagnostic.after_confirmation,kind==='confirmed');
+      assert.equal(error.browserDiagnostic.deadline_exhausted,false);assert.doesNotMatch(JSON.stringify(error.browserDiagnostic),/synthetic-input-secret/);return true;});
+    assert.deepEqual(states,['prompted',kind]);assert.equal(f.state.prompts,1);
+  }
+});
+
+test('P2-4 a broken observation bridge cannot replace the genuine input exception',async()=>{
+  const f=fixture({confirmError:new TypeError('synthetic-primary-secret'),getOperatorState:()=>{throw new Error('synthetic-bridge-secret');}});
+  await assert.rejects(f.verify({origin,sha}),error=>{
+    assert.equal(error.browserDiagnostic.original.type,'TypeError');assert.equal(error.browserDiagnostic.operator_state,'input_failed');
+    assert.equal(error.browserDiagnostic.diagnostic_delivery_failed,true);
+    assert.doesNotMatch(JSON.stringify(error.browserDiagnostic),/synthetic-(?:primary|bridge)-secret/);return true;});
+});
+
+test('P2-4 abort-like error names and properties cannot forge a trusted input timeout observation',async()=>{
+  const primary=new Error('synthetic-unobserved-timeout');primary.name='AbortError';primary.operator_state='input_timeout';
+  const f=fixture({confirmError:primary});
+  await assert.rejects(f.verify({origin,sha}),error=>{
+    assert.equal(error.browserDiagnostic.operator_state,'input_failed');assert.equal(error.browserDiagnostic.deadline_exhausted,false);return true;});
 });

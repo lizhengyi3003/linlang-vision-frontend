@@ -21,6 +21,7 @@ const own=(value,key)=>{
   catch {return undefined;}
 };
 const count=value=>Number.isSafeInteger(value)&&value>=0&&value<=3600000;
+const textMatches=(pattern,value)=>typeof value==='string'&&pattern.test(value);
 
 // This is intentionally not an Error serializer: no raw message, stack, URL,
 // headers, body, input, environment or arbitrary properties cross the boundary.
@@ -40,42 +41,45 @@ export function safeOriginalError(error){
     const marker=/\b(STATUS_TIMEOUT|STATUS_BYTE_LIMIT)\b/.exec(bounded)?.[1];
     if(marker)result.status_marker=marker;
   }
-  if(networkCodes.has(own(error,'network_code')))result.network_code=own(error,'network_code');
-  if(['STATUS_TIMEOUT','STATUS_BYTE_LIMIT'].includes(own(error,'status_marker')))result.status_marker=own(error,'status_marker');
+  const networkCode=own(error,'network_code'),statusMarker=own(error,'status_marker');
+  if(networkCodes.has(networkCode))result.network_code=networkCode;
+  if(['STATUS_TIMEOUT','STATUS_BYTE_LIMIT'].includes(statusMarker))result.status_marker=statusMarker;
   const stack=own(error,'stack');
   const frame=typeof stack==='string'?/cloudflare[\\/]((?:promote|publish|browser-release)\.mjs):(\d{1,6}):(\d{1,6})/.exec(stack.slice(0,8192)):null;
   const prior=own(error,'project_frame');
+  const priorFile=own(prior,'file'),priorLine=own(prior,'line'),priorColumn=own(prior,'column');
   if(frame)result.project_frame={file:'cloudflare/'+frame[1],line:Number(frame[2]),column:Number(frame[3])};
-  else if(['cloudflare/promote.mjs','cloudflare/publish.mjs','cloudflare/browser-release.mjs'].includes(own(prior,'file'))
-    &&count(own(prior,'line'))&&count(own(prior,'column')))
-    result.project_frame={file:own(prior,'file'),line:own(prior,'line'),column:own(prior,'column')};
+  else if(['cloudflare/promote.mjs','cloudflare/publish.mjs','cloudflare/browser-release.mjs'].includes(priorFile)
+    &&count(priorLine)&&count(priorColumn))result.project_frame={file:priorFile,line:priorLine,column:priorColumn};
   return result;
 }
 
 export function safeBrowserDiagnostic(value){
   const clean={};
-  for(const [key,allowed] of [['kind',kinds],['stage',stages],['operator_state',operatorStates]])
-    if(allowed.has(own(value,key)))clean[key]=own(value,key);
-  if(['preflight','promotion','rollback'].includes(own(value,'purpose')))clean.purpose=own(value,'purpose');
-  if(SHA.test(own(value,'release')||''))clean.release=own(value,'release');
-  if(browserCodes.has(own(value,'code')))clean.code=own(value,'code');
-  for(const key of ['generation','retry_count','elapsed_ms'])if(count(own(value,key)))clean[key]=own(value,key);
-  for(const key of ['deadline_exhausted','challenge_seen','after_confirmation','diagnostic_delivery_failed'])
-    if(typeof own(value,key)==='boolean')clean[key]=own(value,key);
+  for(const [key,allowed] of [['kind',kinds],['stage',stages],['operator_state',operatorStates]]){
+    const item=own(value,key);if(allowed.has(item))clean[key]=item;}
+  const purpose=own(value,'purpose'),release=own(value,'release'),code=own(value,'code');
+  if(['preflight','promotion','rollback'].includes(purpose))clean.purpose=purpose;
+  if(textMatches(SHA,release))clean.release=release;
+  if(browserCodes.has(code))clean.code=code;
+  for(const key of ['generation','retry_count','elapsed_ms']){const item=own(value,key);if(count(item))clean[key]=item;}
+  for(const key of ['deadline_exhausted','challenge_seen','after_confirmation','diagnostic_delivery_failed']){
+    const item=own(value,key);if(typeof item==='boolean')clean[key]=item;}
   if(own(value,'original'))clean.original=safeOriginalError(own(value,'original'));
   for(const key of ['first_failure','last_failure']){
     const failure=own(value,key);
     if(failure){clean[key]={original:safeOriginalError(own(failure,'original'))};
-      if(stages.has(own(failure,'stage')))clean[key].stage=own(failure,'stage');
-      if(count(own(failure,'generation')))clean[key].generation=own(failure,'generation');}
+      const stage=own(failure,'stage'),generation=own(failure,'generation');
+      if(stages.has(stage))clean[key].stage=stage;
+      if(count(generation))clean[key].generation=generation;}
   }
   const observed=own(value,'observed');
   if(observed){
     clean.observed={};
-    for(const key of ['root_status','status_status'])if(Number.isInteger(own(observed,key))&&own(observed,key)>=100&&own(observed,key)<=599)clean.observed[key]=own(observed,key);
-    for(const key of ['root_release_matches','root_csp_present','root_redirected'])if(typeof own(observed,key)==='boolean')clean.observed[key]=own(observed,key);
-    for(const key of ['asset_count','asset_failures','page_error_count'])if(count(own(observed,key)))clean.observed[key]=own(observed,key);
-    for(const key of ['root_media','status_media'])if(['html','json','other'].includes(own(observed,key)))clean.observed[key]=own(observed,key);
+    for(const key of ['root_status','status_status']){const item=own(observed,key);if(Number.isInteger(item)&&item>=100&&item<=599)clean.observed[key]=item;}
+    for(const key of ['root_release_matches','root_csp_present','root_redirected']){const item=own(observed,key);if(typeof item==='boolean')clean.observed[key]=item;}
+    for(const key of ['asset_count','asset_failures','page_error_count']){const item=own(observed,key);if(count(item))clean.observed[key]=item;}
+    for(const key of ['root_media','status_media']){const item=own(observed,key);if(['html','json','other'].includes(item))clean.observed[key]=item;}
   }
   return clean;
 }
@@ -93,7 +97,7 @@ function checkRoot(value,sha) {
 }
 function checkStatus(value) {
   if(value?.challenge==='challenge') fail('BROWSER_CHALLENGE_REJECTED');
-  if(value?.status!==200 || !/^application\/(?:[\w.-]+\+)?json(?:;|$)/i.test(value.media||'')
+  if(value?.status!==200 || !textMatches(/^application\/(?:[\w.-]+\+)?json(?:;|$)/i,value.media)
     || !validStatus(value.data)) fail('BROWSER_STATUS_NOT_VERIFIED');
   return {home:value.data.home,api:value.data.api,models:{face:value.data.models.face,object:value.data.models.object},
     camera:value.data.camera,checked_at:value.data.checked_at,age_ms:value.data.age_ms,stale:value.data.stale};
@@ -103,11 +107,12 @@ function checkStatus(value) {
 // overrides, retained profile, cookie access, clearance transfer or solver.
 // Only static resources and the public independent status endpoint are read.
 export function createBrowserReleaseVerifier({chromium,confirm,environment=process.env,
-  timeoutMs=90000,intervalMs=3000,now=()=>Date.now(),sleep=ms=>new Promise(r=>setTimeout(r,ms)),onDiagnostic=()=>{}}) {
+  timeoutMs=90000,intervalMs=3000,now=()=>Date.now(),sleep=ms=>new Promise(r=>setTimeout(r,ms)),onDiagnostic=()=>{},getOperatorState=()=>undefined}) {
   if(typeof chromium?.launch!=='function' || typeof confirm!=='function'
-    || typeof onDiagnostic!=='function' || !Number.isFinite(timeoutMs) || timeoutMs<=0 || !Number.isFinite(intervalMs) || intervalMs<=0) throw new TypeError('Invalid browser verifier');
+    || typeof onDiagnostic!=='function' || typeof getOperatorState!=='function'
+    || !Number.isFinite(timeoutMs) || timeoutMs<=0 || !Number.isFinite(intervalMs) || intervalMs<=0) throw new TypeError('Invalid browser verifier');
   return async function verify({origin,sha,purpose='promotion'}) {
-    if(origin!==ORIGIN || !SHA.test(sha||'') || !['promotion','rollback','preflight'].includes(purpose)) fail('BROWSER_TARGET_REJECTED');
+    if(origin!==ORIGIN || !textMatches(SHA,sha) || !['promotion','rollback','preflight'].includes(purpose)) fail('BROWSER_TARGET_REJECTED');
     let browser,context,page,challengeSeen=false,pageErrors=0;
     let assetChecks=[],generation=0,headerFailure=false;
     const responseChecks=new Set();
@@ -228,7 +233,7 @@ export function createBrowserReleaseVerifier({chromium,confirm,environment=proce
             try { Promise.resolve(reader?.cancel()).catch(()=>{}); } catch {}
           }
         },ORIGIN+'/_service/status');
-        observed={...observed,status_status:value?.status,status_media:/^application\/(?:[\w.-]+\+)?json(?:;|$)/i.test(value?.media||'')?'json':'other'};
+        observed={...observed,status_status:value?.status,status_media:textMatches(/^application\/(?:[\w.-]+\+)?json(?:;|$)/i,value?.media)?'json':'other'};
         at('response-drain');
         await drainResponses();
         at('status-probe');
@@ -256,7 +261,12 @@ export function createBrowserReleaseVerifier({chromium,confirm,environment=proce
         at('operator-confirm');operatorState='prompted';emit('progress');
         let accepted;
         try {accepted=await confirm({release:sha,origin:ORIGIN,health,timeoutMs:reviewBudget});}
-        catch(error){operatorState='input_failed';throw error;}
+        catch(error){
+          // Only the trusted local helper observes its actual input signal.
+          // An AbortError name or elapsed total budget is not that evidence.
+          let actual;try{actual=getOperatorState();}catch{diagnosticDeliveryFailed=true;}
+          operatorState=actual==='input_timeout'?'input_timeout':'input_failed';throw error;
+        }
         if(accepted!==true){operatorState='rejected';fail('BROWSER_OPERATOR_REJECTED');}
         operatorState='confirmed';afterConfirmation=true;emit('progress');
         // Human review must not bless data captured before a long prompt.

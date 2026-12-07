@@ -99,6 +99,12 @@ prepare-only 是受信 main 代码约束，不是 Cloudflare 权限隔离。现�
 
 Windows 在创建子目录前先拒绝现有祖先的链接/junction，并用只读 `Get-Acl` 检查受信父目录与新文件的实际 DACL/owner：当前用户必须拥有适用于该对象的 FullControl，只允许该用户、SYSTEM、Administrators 的 Allow ACE，不允许其他读者或不可验证项。`mode:0600/0700` 不作为 Windows ACL 保证。不提权、不改 ACL、不覆盖安全策略；实际父目录权限不合格或只读探针失败就拒绝提升，须另行解决私有存储能力缺口。POSIX 检查当前 uid 与目录 0700/文件 0600。目录权限和 no-follow/exclusive 创建不提供同一操作系统用户的恶意进程隔离。
 
+ACL 探针执行器也属于信任边界：本机策略在源码中固定 `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`，启动前检查文件及祖先为非链接、类型正确且 canonical 路径与策略一致，并把工作目录固定为该系统根。不会从 CWD、父 PATH、`SystemRoot/WINDIR` 环境、候选或命令参数搜索其它执行器；子环境仅使用该固定根。缺少此系统路径或不能确认它时激活前拒绝，不回退到裸程序名、提权或绕策略。不同 Windows 安装根须先修改并审查受信源码策略；测试中的带空格系统根及文件接口仅为显式 JS 夹具，不是 CLI 配置入口。该策略依赖系统目录的既有操作系统保护，不声称抵御已被管理员替换的系统二进制，也未在本轮执行真实能力探针。
+
+回执中的 SHA、UUID、path、digest 先检查 `typeof === 'string'`，ID 仅接受规定的基本字符串或安全整数；验证后复制同一基本值。boxed String、`Symbol.toPrimitive`、`toString/toJSON` 钩子对象不参与转换或序列化。嵌套数组只按有界的自有数据槽复制到新数组，不调用输入的 iterator、slice/filter 或序列化方法，输出不保留输入对象引用。
+
+回退的 `browser_status` 取已实际完成的逐 release 检查结果；后续原生 GET 失败或外部部署接管不会把全绿浏览器检查改为失败。`native_status:restored` 只表示此前恢复已被读回，末次归属复核另以 `native_recheck_status`、stage/cause 和整体 status 表达，不能据历史恢复成功推断当前归属。TTY helper 把实际观察状态通过本机同步函数桥接给浏览器诊断；该桥只用于失败分类，不提供确认、放行或重试能力，不根据异常名或总体耗时猜输入超时。桥读取失败保留真正的输入异常并标记诊断不完整。
+
 本包只做合成 native/浏览器/TTY、内存文件系统和故障注入回归；没有用真实 Windows 用户目录证明 ACL 已满足，也没有重新运行 Edge、原生切流或回退。所有测试注入仅是受信源码调用的 JS 参数，CLI、环境变量或候选不能开启跳过 TTY、浏览器或人工确认的路径。旧失败窗口的更细原因仍未知，不能用新诊断源码推断旧错误是超时、挑战或未确认；下次正常发布还需要新的精确候选和批准窗口。
 
 ## 失败和回退

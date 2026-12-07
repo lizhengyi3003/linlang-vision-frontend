@@ -3,8 +3,8 @@ import {createInterface} from 'node:readline/promises';
 import {stdin,stdout} from 'node:process';
 import {execFileSync} from 'node:child_process';
 import * as fs from 'node:fs/promises';
-import {constants} from 'node:fs';
-import {dirname,join,resolve} from 'node:path';
+import {constants,lstatSync,realpathSync} from 'node:fs';
+import {dirname,join,resolve,win32} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {homedir} from 'node:os';
 import {randomUUID} from 'node:crypto';
@@ -14,6 +14,11 @@ import {publishFrontend,safeCause,safePublishReport} from './publish.mjs';
 
 const SHA=/^[a-f0-9]{40}$/,UUID=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const own=(v,k)=>{try{const d=Object.getOwnPropertyDescriptor(v||{},k);return d&&'value'in d?d.value:undefined;}catch{return undefined;}};
+const textMatches=(pattern,value)=>typeof value==='string'&&pattern.test(value);
+const ownItems=(value,limit)=>{const result=[],length=own(value,'length');
+  if(Array.isArray(value)&&Number.isSafeInteger(length)&&length>=0)for(let index=0;index<Math.min(length,limit);index++)result.push(own(value,`${index}`));return result;};
+const primitiveId=value=>typeof value==='string'&&/^[1-9][0-9]{0,19}$/.test(value)?value:
+  Number.isSafeInteger(value)&&value>0?`${value}`:undefined;
 export const RECEIPT_LIMITS=Object.freeze({recordBytes:16384,journalBytes:262144,terminalReserve:65536,progressRecords:512,summaryBytes:32768,errorCodes:8});
 const receiptCodes=new Set(['LOCAL_RECEIPT_INIT_FAILED','LOCAL_RECEIPT_PATH_UNTRUSTED','LOCAL_RECEIPT_ACL_UNVERIFIABLE',
   'LOCAL_RECEIPT_IO_FAILED','LOCAL_RECEIPT_BUDGET_EXCEEDED','LOCAL_RECEIPT_FORMAT_FAILED',
@@ -27,23 +32,24 @@ function addCode(list,error,fallback='LOCAL_RECEIPT_IO_FAILED'){
   if(!list.includes(code)&&list.length<RECEIPT_LIMITS.errorCodes)list.push(code);
 }
 function safeOutcome(value){
+  const publicationStatus=own(value,'publication_status'),operatorState=own(value,'operator_state');
   const clean={schema:1,autoRetryAllowed:false,
-    publication_status:['verified','failed','not-attempted','skipped','unknown'].includes(own(value,'publication_status'))?own(value,'publication_status'):'unknown',
-    operator_state:operatorStates.has(own(value,'operator_state'))?own(value,'operator_state'):'not_reached'};
+    publication_status:['verified','failed','not-attempted','skipped','unknown'].includes(publicationStatus)?publicationStatus:'unknown',
+    operator_state:operatorStates.has(operatorState)?operatorState:'not_reached'};
   if(own(value,'result'))clean.result=safePublishReport(own(value,'result'));
   if(own(value,'primary'))clean.primary=safeCause(own(value,'primary'));
-  if(SHA.test(own(value,'release')||''))clean.release=own(value,'release');
-  const codes=own(value,'evidence_errors');
-  clean.evidence_errors=Array.isArray(codes)?[...new Set(codes.filter(v=>receiptCodes.has(v)))].slice(0,RECEIPT_LIMITS.errorCodes):[];
+  const release=own(value,'release');if(textMatches(SHA,release))clean.release=release;
+  clean.evidence_errors=safeEvidenceCodes(own(value,'evidence_errors'));
   return clean;
 }
+function safeEvidenceCodes(value){return [...new Set(ownItems(value,RECEIPT_LIMITS.errorCodes).filter(v=>typeof v==='string'&&receiptCodes.has(v)))];}
 function safeRecord(value){
   const phase=own(value,'phase');
   if(!['initialized','verified-github-candidate','rollback-snapshot','activation-attempt','native-active','native-restored',
     'browser-diagnostic','primary-failure','operator','failure','publication-outcome'].includes(phase))throw problem('LOCAL_RECEIPT_FORMAT_FAILED');
   const clean={phase};
   if(phase==='browser-diagnostic')clean.diagnostic=safeBrowserDiagnostic(own(value,'diagnostic'));
-  else if(phase==='operator')clean.operator_state=operatorStates.has(own(value,'operator_state'))?own(value,'operator_state'):'not_reached';
+  else if(phase==='operator'){const state=own(value,'operator_state');clean.operator_state=operatorStates.has(state)?state:'not_reached';}
   else if(phase==='failure'){
     clean.cause=safeCause(own(value,'cause'));if(own(value,'report'))clean.report=safePublishReport(own(value,'report'));
   }else if(phase==='publication-outcome')clean.outcome=safeOutcome(own(value,'outcome'));
@@ -53,32 +59,52 @@ function safeRecord(value){
     if(typeof marker==='string'&&/^class-release:[a-f0-9]{40}:[a-f0-9-]{36}$/i.test(marker))clean.marker=marker;
     const provenance=own(value,'provenance');
     if(provenance){clean.provenance={};
-      for(const k of ['preparation_run_id','preparation_run_attempt','artifact_id'])if(/^[1-9][0-9]{0,19}$/.test(String(own(provenance,k)||'')))clean.provenance[k]=String(own(provenance,k));
-      if(/^sha256:[a-f0-9]{64}$/.test(own(provenance,'artifact_digest')||''))clean.provenance.artifact_digest=own(provenance,'artifact_digest');}
+      for(const k of ['preparation_run_id','preparation_run_attempt','artifact_id']){const id=primitiveId(own(provenance,k));if(id!==undefined)clean.provenance[k]=id;}
+      const digest=own(provenance,'artifact_digest');if(textMatches(/^sha256:[a-f0-9]{64}$/,digest))clean.provenance.artifact_digest=digest;}
   }
   return clean;
 }
 
 // Only read the current token's SID and this path's DACL. No ACL modification,
 // elevation, execution-policy override, shell interpolation or token environment.
-export function readWindowsAcl(path,{run=execFileSync,environment=process.env}={}){
+const PINNED_WINDOWS_SYSTEM_DIRECTORY='C:\\Windows';
+// The default is a reviewed host policy literal, never SystemRoot/PATH/CWD.
+// The alternative directory/files arguments are explicit JS fixture seams only.
+export function resolveWindowsAclHost({trustedSystemDirectory=PINNED_WINDOWS_SYSTEM_DIRECTORY,systemFiles={lstatSync,realpathSync}}={}){
+  try{
+    if(typeof trustedSystemDirectory!=='string'||! /^[a-z]:\\/i.test(trustedSystemDirectory)
+      ||/[\x00-\x1f]/.test(trustedSystemDirectory)||win32.normalize(trustedSystemDirectory)!==trustedSystemDirectory
+      ||trustedSystemDirectory===win32.parse(trustedSystemDirectory).root)throw problem('LOCAL_RECEIPT_ACL_UNVERIFIABLE');
+    const executable=win32.join(trustedSystemDirectory,'System32','WindowsPowerShell','v1.0','powershell.exe');
+    for(let at=executable;;at=win32.dirname(at)){
+      const stat=systemFiles.lstatSync(at),canonical=systemFiles.realpathSync(at);
+      if(stat.isSymbolicLink()||!(at===executable?stat.isFile():stat.isDirectory())
+        ||typeof canonical!=='string'||canonical.toLowerCase()!==at.toLowerCase())throw problem('LOCAL_RECEIPT_ACL_UNVERIFIABLE');
+      if(at===win32.parse(at).root)break;
+    }
+    return {executable,systemRoot:trustedSystemDirectory};
+  }catch{throw problem('LOCAL_RECEIPT_ACL_UNVERIFIABLE');}
+}
+export function readWindowsAcl(path,{run=execFileSync,trustedSystemDirectory,systemFiles}={}){
+  if(typeof path!=='string'||path.length===0||path.length>32767||/[\x00-\x1f]/.test(path))throw problem('LOCAL_RECEIPT_ACL_UNVERIFIABLE');
+  const {executable,systemRoot}=resolveWindowsAclHost({trustedSystemDirectory,systemFiles});
   const script="$ErrorActionPreference='Stop';$p=([Console]::In.ReadToEnd()|ConvertFrom-Json).path;"+
     "$a=Get-Acl -LiteralPath $p;$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;"+
     "$r=@($a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])|ForEach-Object {"+
     "@{sid=$_.IdentityReference.Value;allow=($_.AccessControlType -eq 'Allow');rights=[int]$_.FileSystemRights;"+
     "applies=(($_.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -eq 0)}});"+
     "@{sid=$sid;owner=$a.GetOwner([Security.Principal.SecurityIdentifier]).Value;access=$r}|ConvertTo-Json -Depth 4 -Compress";
-  try{return JSON.parse(run('powershell.exe',['-NoLogo','-NoProfile','-NonInteractive','-Command',script],{
+  try{return JSON.parse(run(executable,['-NoLogo','-NoProfile','-NonInteractive','-Command',script],{
     input:JSON.stringify({path}),encoding:'utf8',timeout:3000,maxBuffer:16384,windowsHide:true,
-    env:Object.fromEntries(['SystemRoot','WINDIR'].filter(k=>typeof environment[k]==='string').map(k=>[k,environment[k]])),
+    cwd:systemRoot,env:{SystemRoot:systemRoot,WINDIR:systemRoot},
     stdio:['pipe','pipe','ignore']}));}catch{throw problem('LOCAL_RECEIPT_ACL_UNVERIFIABLE');}
 }
 export function verifyWindowsAcl(document){
   const sid=own(document,'sid'),access=own(document,'access');
-  if(!/^S-1-5-21-(?:[0-9]+-){2}[0-9]+-[0-9]+$/.test(sid||'')||own(document,'owner')!==sid||!Array.isArray(access)||!access.length)
+  if(!textMatches(/^S-1-5-21-(?:[0-9]+-){2}[0-9]+-[0-9]+$/,sid)||own(document,'owner')!==sid||!Array.isArray(access)||!access.length||access.length>256)
     throw problem('LOCAL_RECEIPT_ACL_UNVERIFIABLE');
   let rights=0;
-  for(const rule of access){
+  for(const rule of ownItems(access,256)){
     if(own(rule,'allow')!==true||![sid,'S-1-5-18','S-1-5-32-544'].includes(own(rule,'sid'))||!Number.isInteger(own(rule,'rights'))||typeof own(rule,'applies')!=='boolean')
       throw problem('LOCAL_RECEIPT_PATH_UNTRUSTED');
     if(own(rule,'sid')===sid&&own(rule,'applies'))rights|=own(rule,'rights');
@@ -174,7 +200,7 @@ export async function createLocalJournal({env=process.env,io=fs,platform=process
 
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 export function requireCleanRelease(sha,{git=(...args)=>execFileSync('git',['-C',root,...args],{encoding:'utf8',stdio:['ignore','pipe','ignore']})}={}) {
-  if(!/^[a-f0-9]{40}$/.test(sha||'')) throw problem('LOCAL_RELEASE_SHA_REQUIRED');
+  if(!textMatches(SHA,sha)) throw problem('LOCAL_RELEASE_SHA_REQUIRED');
   try {
     if(git('rev-parse','HEAD').trim()!==sha || git('status','--porcelain','--untracked-files=normal').trim()
       || !/^https:\/\/github\.com\/lizhengyi3003\/linlang-vision-frontend(?:\.git)?$/.test(git('remote','get-url','origin').trim()))
@@ -222,7 +248,7 @@ export async function promoteLocal({env=process.env,input=stdin,output=stdout,
       '\nPrevious deployment: '+selected.candidate.previous.deployment_id+'\n');
     const require=createRequire(import.meta.url);
     const chromium=loadChromium?await loadChromium():require(env.BROWSER_PLAYWRIGHT_MODULE||'@playwright/test').chromium;
-    const releaseCheck=createBrowserReleaseVerifier({chromium,environment:env,
+    const releaseCheck=createBrowserReleaseVerifier({chromium,environment:env,getOperatorState:()=>operatorState,
       onDiagnostic:diagnostic=>observe({phase:'browser-diagnostic',diagnostic}),
       confirm:async({release:requested,timeoutMs})=>{
         if(!active||active.release!==requested||active.version_id!==selected.candidate.version_id)return false;
@@ -250,7 +276,7 @@ export async function promoteLocal({env=process.env,input=stdin,output=stdout,
   const complete=saved.complete===true&&errors.length===0;
   const contract={...outcome,receipt_status:complete?'complete':'incomplete',summary_persisted:saved.summary_persisted===true,
     outcome:outcome.publication_status==='verified'?(complete?'published-verified':'published-evidence-incomplete'):'publication-not-verified',
-    evidence_errors:[...new Set([...outcome.evidence_errors,...(saved.evidence_errors||[]).filter(v=>receiptCodes.has(v)),...errors])].slice(0,RECEIPT_LIMITS.errorCodes)};
+    evidence_errors:[...new Set([...outcome.evidence_errors,...safeEvidenceCodes(own(saved,'evidence_errors')),...errors])].slice(0,RECEIPT_LIMITS.errorCodes)};
   if(hasPrimary){if(primary&&typeof primary==='object')outcomes.set(primary,contract);throw primary;}
   if(!complete){const error=problem('LOCAL_PUBLISHED_EVIDENCE_INCOMPLETE');error.report=contract;outcomes.set(error,contract);throw error;}
   return {result,receipt:journal.receipt,summary:saved.summary,contract};

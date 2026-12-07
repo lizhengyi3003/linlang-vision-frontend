@@ -36,6 +36,10 @@ const publicCodes=new Set(('UNCLASSIFIED BASELINE_CHANGED_BEFORE_PUBLISH BASELIN
   'LOCAL_RELEASE_SHA_REQUIRED LOCAL_CHECKOUT_NOT_EXACT_CLEAN_RELEASE LOCAL_PROMOTION_LOCKED_INSPECT_BEFORE_REMOVING LOCAL_PROMOTION_SKIPPED').split(' '));
 const field=(value,key)=>{try{const d=Object.getOwnPropertyDescriptor(value||{},key);return d&&'value'in d?d.value:undefined;}catch{return undefined;}};
 const safeCount=value=>Number.isSafeInteger(value)&&value>=0&&value<=3600000;
+const textMatches=(pattern,value)=>typeof value==='string'&&pattern.test(value);
+const ownItems=(value,limit)=>{const result=[],length=field(value,'length');
+  if(Array.isArray(value)&&Number.isSafeInteger(length)&&length>=0)for(let index=0;index<Math.min(length,limit);index++)result.push(field(value,`${index}`));return result;};
+const copyText=(target,key,source,pattern)=>{const value=field(source,key);if(textMatches(pattern,value))target[key]=value;};
 const reportStages=new Set(['create-native','verify-create-ack','verify-active-native','verify-public-release','recheck-active-native',
   'ownership','restore-request','restore-ack-parse','restore-active-read','restore-active-match','verify-version-bindings',
   'verify-previous-public-release','recheck-native']);
@@ -45,26 +49,26 @@ export function safeCause(error) {
   const stack=field(error,'stack');
   const frame = typeof stack==='string'?/publish\.mjs:(\d{1,6}):(\d{1,6})/.exec(stack.slice(0,8192)):null;
   if (frame) cause.publisher_line = Number(frame[1]);
-  else if(safeCount(field(error,'publisher_line')))cause.publisher_line=field(error,'publisher_line');
+  else {const line=field(error,'publisher_line');if(safeCount(line))cause.publisher_line=line;}
   const d = field(error,'apiDiagnostic')||field(error,'api');
   const path=field(d,'path'),method=field(d,'method');
-  if (d && ['GET','POST'].includes(method) && (path==='/workers/assets/upload'
-    || /^\/workers\/scripts\/class-vision-edge\/(?:deployments|versions|settings|assets-upload-session)$/.test(path||'')
-    || /^\/workers\/scripts\/class-vision-edge\/versions\/[a-f0-9-]{36}$/i.test(path||''))) {
+  if (d && ['GET','POST'].includes(method) && typeof path==='string' && (path==='/workers/assets/upload'
+    || /^\/workers\/scripts\/class-vision-edge\/(?:deployments|versions|settings|assets-upload-session)$/.test(path)
+    || /^\/workers\/scripts\/class-vision-edge\/versions\/[a-f0-9-]{36}$/i.test(path))) {
     cause.api = {method,path,error_codes:[]};
     const status=field(d,'httpStatus')??field(d,'http_status');
     if(Number.isInteger(status)&&status>=100&&status<=599)cause.api.http_status=status;
     const codes=field(d,'errorCodes')??field(d,'error_codes');
-    if(Array.isArray(codes))cause.api.error_codes=codes.slice(0,8).filter(Number.isSafeInteger);
+    cause.api.error_codes=ownItems(codes,8).filter(Number.isSafeInteger);
   }
   const n = field(error,'nativeDiagnostic')||field(error,'native');
   if (n) {
     cause.native = {};
     for (const key of ['id_valid','strategy_percentage','versions_is_array','versions_match']) {
-      if (typeof field(n,key) === 'boolean') cause.native[key] = field(n,key);
+      const item=field(n,key);if(typeof item==='boolean')cause.native[key]=item;
     }
     for (const key of ['expected_deployment_id','observed_deployment_id']) {
-      if (uuidPattern.test(field(n,key) || '')) cause.native[key] = field(n,key);
+      copyText(cause.native,key,n,uuidPattern);
     }
   }
   const browser=field(error,'browserDiagnostic')||field(error,'browser');
@@ -76,60 +80,66 @@ export function safeCause(error) {
 export function safePublishReport(value){
   const result={autoRetryAllowed:false};
   if(field(value,'worker')==='class-vision-edge')result.worker='class-vision-edge';
-  for(const key of ['release'])if(shaPattern.test(field(value,key)||''))result[key]=field(value,key);
-  for(const key of ['version_id','deployment_id'])if(uuidPattern.test(field(value,key)||''))result[key]=field(value,key);
-  for(const key of ['assets','static_bytes'])if(Number.isSafeInteger(field(value,key))&&field(value,key)>=0&&field(value,key)<=1e9)result[key]=field(value,key);
-  if(['verified','failed','skipped','prepared-awaiting-browser','not-attempted','skipped-not-owner'].includes(field(value,'status')))result.status=field(value,'status');
-  if(reportStages.has(field(value,'stage')))result.stage=field(value,'stage');
+  copyText(result,'release',value,shaPattern);
+  for(const key of ['version_id','deployment_id'])copyText(result,key,value,uuidPattern);
+  for(const key of ['assets','static_bytes']){const item=field(value,key);if(Number.isSafeInteger(item)&&item>=0&&item<=1e9)result[key]=item;}
+  const status=field(value,'status'),stage=field(value,'stage');
+  if(['verified','failed','skipped','prepared-awaiting-browser','not-attempted','skipped-not-owner'].includes(status))result.status=status;
+  if(reportStages.has(stage))result.stage=stage;
   if(field(value,'cause'))result.cause=safeCause(field(value,'cause'));
-  const versions=items=>Array.isArray(items)?items.slice(0,20).filter(v=>uuidPattern.test(field(v,'version_id')||'')
-    &&typeof field(v,'percentage')==='number'&&Number.isFinite(field(v,'percentage'))&&field(v,'percentage')>0&&field(v,'percentage')<=100)
-    .map(v=>({version_id:field(v,'version_id'),percentage:field(v,'percentage')})):[];
-  const releases=items=>Array.isArray(items)?items.slice(0,20).filter(v=>uuidPattern.test(field(v,'version_id')||'')&&shaPattern.test(field(v,'release')||''))
-    .map(v=>({version_id:field(v,'version_id'),release:field(v,'release')})):[];
+  const versions=items=>ownItems(items,20).flatMap(v=>{
+    const id=field(v,'version_id'),percentage=field(v,'percentage');
+    return textMatches(uuidPattern,id)&&typeof percentage==='number'&&Number.isFinite(percentage)&&percentage>0&&percentage<=100
+      ?[{version_id:id,percentage}]:[];});
+  const releases=items=>ownItems(items,20).flatMap(v=>{
+    const id=field(v,'version_id'),release=field(v,'release');
+    return textMatches(uuidPattern,id)&&textMatches(shaPattern,release)?[{version_id:id,release}]:[];});
   const previous=field(value,'previous');
   if(previous){result.previous={versions:versions(field(previous,'versions')),releases:releases(field(previous,'releases'))};
-    if(uuidPattern.test(field(previous,'deployment_id')||''))result.previous.deployment_id=field(previous,'deployment_id');
+    copyText(result.previous,'deployment_id',previous,uuidPattern);
     if(field(previous,'strategy')==='percentage')result.previous.strategy='percentage';}
   const rollback=field(value,'rollback');
   if(rollback){
     result.rollback={};
-    if(['verified','failed','not-attempted','skipped-not-owner'].includes(field(rollback,'status')))result.rollback.status=field(rollback,'status');
-    if(reportStages.has(field(rollback,'stage')))result.rollback.stage=field(rollback,'stage');
-    for(const key of ['native_status','browser_status'])if(['restored','verified','failed','unverified','not-attempted','skipped-not-owner'].includes(field(rollback,key)))result.rollback[key]=field(rollback,key);
-    if(typeof field(rollback,'native_restored')==='boolean')result.rollback.native_restored=field(rollback,'native_restored');
-    for(const key of ['deployment_id','observed_deployment_id'])if(uuidPattern.test(field(rollback,key)||''))result.rollback[key]=field(rollback,key);
+    const rollbackStatus=field(rollback,'status'),rollbackStage=field(rollback,'stage'),nativeRestored=field(rollback,'native_restored');
+    if(['verified','failed','not-attempted','skipped-not-owner'].includes(rollbackStatus))result.rollback.status=rollbackStatus;
+    if(reportStages.has(rollbackStage))result.rollback.stage=rollbackStage;
+    for(const key of ['native_status','browser_status','native_recheck_status']){const item=field(rollback,key);
+      if(['restored','verified','failed','unverified','not-attempted','skipped-not-owner'].includes(item))result.rollback[key]=item;}
+    if(typeof nativeRestored==='boolean')result.rollback.native_restored=nativeRestored;
+    for(const key of ['deployment_id','observed_deployment_id'])copyText(result.rollback,key,rollback,uuidPattern);
     if(field(rollback,'cause'))result.rollback.cause=safeCause(field(rollback,'cause'));
     result.rollback.versions=versions(field(rollback,'versions'));
     result.rollback.releases=releases(field(rollback,'releases'));
     const restored=field(rollback,'restored_native');
     if(restored){result.rollback.restored_native={versions:versions(field(restored,'versions'))};
-      if(uuidPattern.test(field(restored,'deployment_id')||''))result.rollback.restored_native.deployment_id=field(restored,'deployment_id');}
+      copyText(result.rollback.restored_native,'deployment_id',restored,uuidPattern);}
     const outcomes=field(rollback,'browser_results');
-    if(Array.isArray(outcomes))result.rollback.browser_results=outcomes.slice(0,20).filter(v=>shaPattern.test(field(v,'release')||''))
-      .map(v=>({release:field(v,'release'),status:field(v,'status')==='verified'?'verified':'failed',
-        ...(field(v,'cause')?{cause:safeCause(field(v,'cause'))}:{})}));
+    if(Array.isArray(outcomes))result.rollback.browser_results=ownItems(outcomes,20).flatMap(v=>{
+      const release=field(v,'release'),cause=field(v,'cause');
+      return textMatches(shaPattern,release)?[{release,status:field(v,'status')==='verified'?'verified':'failed',
+        ...(cause?{cause:safeCause(cause)}:{})}]:[];});
   }
   const health=field(value,'public_health');
   if(health){
     result.public_health={};
-    for(const key of ['verified','operator_confirmed','diagnostic_delivery_failed'])if(typeof field(health,key)==='boolean')result.public_health[key]=field(health,key);
-    if(shaPattern.test(field(health,'release')||''))result.public_health.release=field(health,'release');
+    for(const key of ['verified','operator_confirmed','diagnostic_delivery_failed']){const item=field(health,key);if(typeof item==='boolean')result.public_health[key]=item;}
+    copyText(result.public_health,'release',health,shaPattern);
     if(field(health,'verification_method')==='visible-edge-browser')result.public_health.verification_method='visible-edge-browser';
   }
-  if(typeof field(value,'diagnostic_delivery_failed')==='boolean')result.diagnostic_delivery_failed=field(value,'diagnostic_delivery_failed');
+  const diagnosticDelivery=field(value,'diagnostic_delivery_failed');if(typeof diagnosticDelivery==='boolean')result.diagnostic_delivery_failed=diagnosticDelivery;
   return result;
 }
 function nativeDeployment(value) {
-  if (!uuidPattern.test(value?.id || '') || value.strategy !== 'percentage'
+  if (!textMatches(uuidPattern,value?.id) || value.strategy !== 'percentage'
     || !Array.isArray(value.versions) || !value.versions.length) {
     const problem = failure('INVALID_NATIVE_DEPLOYMENT');
-    problem.nativeDiagnostic = {id_valid:uuidPattern.test(value?.id || ''),
+    problem.nativeDiagnostic = {id_valid:textMatches(uuidPattern,value?.id),
       strategy_percentage:value?.strategy === 'percentage', versions_is_array:Array.isArray(value?.versions)};
     throw problem;
   }
   const versions = value.versions.map(item => {
-    if (!uuidPattern.test(item?.version_id || '') || !Number.isFinite(item.percentage)
+    if (!textMatches(uuidPattern,item?.version_id) || !Number.isFinite(item.percentage)
       || item.percentage < 0.01 || item.percentage > 100) throw failure('INVALID_NATIVE_PERCENTAGE');
     return {version_id:item.version_id, percentage:item.percentage};
   });
@@ -140,7 +150,7 @@ function nativeDeployment(value) {
 function deploymentAcknowledgement(value) {
   // Create returns an acknowledgement, not the full GET deployment schema.
   // Strategy, versions and ownership must be verified from the separate GET.
-  if (!uuidPattern.test(value?.id || '')) throw failure('INVALID_DEPLOYMENT_ACK');
+  if (!textMatches(uuidPattern,value?.id)) throw failure('INVALID_DEPLOYMENT_ACK');
   return value.id;
 }
 function sameVersions(a, b) {
@@ -153,7 +163,7 @@ function bindingsOf(value) {
 }
 function releaseOf(bindings) {
   const values = bindings.filter(b => b.name === 'FRONTEND_RELEASE' && b.type === 'plain_text');
-  if (values.length !== 1 || !shaPattern.test(values[0].text || '')) throw failure('INVALID_RELEASE_BINDING');
+  if (values.length !== 1 || !textMatches(shaPattern,values[0].text)) throw failure('INVALID_RELEASE_BINDING');
   return values[0].text;
 }
 function settingsFingerprint(settings,expectedRelease) {
@@ -179,24 +189,26 @@ export async function publishFrontend({env = process.env, fetchImpl = fetch,
       diagnosticDeliveryFailed=true;Promise.resolve(pending).catch(()=>{});}}
     catch{diagnosticDeliveryFailed=true;}
   };
-  const token = env.CLOUDFLARE_API_TOKEN?.trim();
-  const ghToken = env.GH_TOKEN?.trim();
+  const configuredToken=field(env,'CLOUDFLARE_API_TOKEN'),configuredGhToken=field(env,'GH_TOKEN');
+  const token=typeof configuredToken==='string'?configuredToken.trim():undefined;
+  const ghToken=typeof configuredGhToken==='string'?configuredGhToken.trim():undefined;
   const account = env.CLOUDFLARE_ACCOUNT_ID;
   const worker = env.CLOUDFLARE_WORKER_NAME || 'class-vision-edge';
   const release = env.RELEASE_SHA || env.GITHUB_SHA;
-  if (!token || !/^[a-f0-9]{32}$/.test(account || '') || worker !== 'class-vision-edge') throw new Error('Missing or invalid scoped deployment configuration');
-  if (!shaPattern.test(release || '')) throw new Error('A full GitHub commit SHA is required');
+  if (!token || !textMatches(/^[a-f0-9]{32}$/,account) || worker !== 'class-vision-edge') throw new Error('Missing or invalid scoped deployment configuration');
+  if (!textMatches(shaPattern,release)) throw new Error('A full GitHub commit SHA is required');
   if (env.GITHUB_REPOSITORY !== repository) throw new Error('Wrong deployment repository');
   if (env.PUBLIC_SITE_URL !== publicSite) throw new Error('Wrong public site origin');
   if (!ghToken || /\s|[\x00-\x1f\x7f]/.test(ghToken)) throw new Error('A read-only GitHub token is required');
 
   if (!['prepare','promote','publish'].includes(operation)) throw failure('INVALID_OPERATION');
   if (operation === 'prepare') {
-    if(!Number.isSafeInteger(Number(env.SOURCE_DIST_ARTIFACT_ID)) || !Number.isSafeInteger(Number(env.GITHUB_RUN_ATTEMPT)) || !Number.isSafeInteger(Number(env.SOURCE_CI_RUN_ATTEMPT))) throw failure('INVALID_PREPARATION_NUMBERS');
-    if(env.CONTROLLER_SHA!==release || !/^[a-f0-9]{64}$/.test(env.VERIFIED_DIST_TREE_SHA256||'')
-      || !/^[1-9][0-9]*$/.test(env.SOURCE_DIST_ARTIFACT_ID||'') || !/^sha256:[a-f0-9]{64}$/.test(env.SOURCE_DIST_ARTIFACT_DIGEST||'')) throw failure('MISSING_VERIFIED_BUILD');
+    const numbers=['SOURCE_DIST_ARTIFACT_ID','GITHUB_RUN_ATTEMPT','SOURCE_CI_RUN_ATTEMPT'].map(name=>field(env,name));
+    if(numbers.some(value=>typeof value!=='string')||numbers.some(value=>!Number.isSafeInteger(Number(value)))) throw failure('INVALID_PREPARATION_NUMBERS');
+    if(env.CONTROLLER_SHA!==release || !textMatches(/^[a-f0-9]{64}$/,env.VERIFIED_DIST_TREE_SHA256)
+      || !textMatches(/^[1-9][0-9]*$/,env.SOURCE_DIST_ARTIFACT_ID) || !textMatches(/^sha256:[a-f0-9]{64}$/,env.SOURCE_DIST_ARTIFACT_DIGEST)) throw failure('MISSING_VERIFIED_BUILD');
     for (const name of ['GITHUB_RUN_ID','GITHUB_RUN_ATTEMPT','SOURCE_CI_RUN_ID','SOURCE_CI_RUN_ATTEMPT']) {
-      if (!/^[1-9][0-9]{0,19}$/.test(env[name] || '')) throw failure('MISSING_PREPARATION_PROVENANCE');
+      if (!textMatches(/^[1-9][0-9]{0,19}$/,env[name])) throw failure('MISSING_PREPARATION_PROVENANCE');
     }
   }
   if (operation === 'promote') {
@@ -236,7 +248,7 @@ export async function publishFrontend({env = process.env, fetchImpl = fetch,
   };
   const latestVersion = async () => {
     const list=await api(`${scriptPath}/versions`);
-    if(!Array.isArray(list?.items) || !list.items.length || list.items.some(v=>!uuidPattern.test(v.id||'') || !Number.isSafeInteger(v.number) || v.number<=0)) throw failure('INVALID_LATEST_VERSION_VIEW');
+    if(!Array.isArray(list?.items) || !list.items.length || list.items.some(v=>!textMatches(uuidPattern,v.id) || !Number.isSafeInteger(v.number) || v.number<=0)) throw failure('INVALID_LATEST_VERSION_VIEW');
     return list.items.reduce((a,b)=>a.number>b.number?a:b);
   };
   const latestVersionId=async()=> (await latestVersion()).id;
@@ -332,7 +344,7 @@ export async function publishFrontend({env = process.env, fetchImpl = fetch,
   // Uploading a version does not change traffic. Never use PUT script here.
   if(operation==='prepare' && await latestVersionId()!==inheritanceSource.id) throw failure('INHERITANCE_SOURCE_CHANGED');
   const uploaded = await api(`${scriptPath}/versions`, {method:'POST', body:form});
-  if (!uuidPattern.test(uploaded?.id || '')) throw failure('INVALID_UPLOADED_VERSION');
+  if (!textMatches(uuidPattern,uploaded?.id)) throw failure('INVALID_UPLOADED_VERSION');
   version = await versionInfo(uploaded.id);
   if(operation==='prepare' && version.number!==inheritanceSource.number+1) throw failure('INHERITANCE_SOURCE_RACED');
   } else {
@@ -380,7 +392,7 @@ export async function publishFrontend({env = process.env, fetchImpl = fetch,
 
   async function recover() {
     if (!publishAttempted) return {status:'not-attempted',native_status:'not-attempted',browser_status:'not-attempted'};
-    let stage = 'ownership', restoredNative=null,browserResults=[];
+    let stage = 'ownership', restoredNative=null,browserResults=[],browserStatus='not-attempted',nativeRecheckStatus='not-attempted';
     try {
       const current = await currentDeployment();
       if (!owns(current)) return {status:'skipped-not-owner',observed_deployment_id:current.id,native_status:'skipped-not-owner',browser_status:'not-attempted'};
@@ -422,15 +434,18 @@ export async function publishFrontend({env = process.env, fetchImpl = fetch,
       browserResults=health.map((result,index)=>({release:previousReleases[index],
         status:result.status==='fulfilled'?'verified':'failed',
         ...(result.status==='rejected'?{cause:safeCause(result.reason)}:{})}));
+      browserStatus=health.every(result=>result.status==='fulfilled')?'verified':'failed';
       if (health.some(result => result.status !== 'fulfilled')) throw failure('RESTORED_HEALTH_FAILED');
       stage = 'recheck-native';
+      nativeRecheckStatus='failed';
       active = await currentDeployment();
       if (active.id !== restoredId || !sameVersions(active.versions, previous.versions)) throw failure('RESTORE_SUPERSEDED');
+      nativeRecheckStatus='verified';
       return {status:'verified', deployment_id:restoredId, versions:previous.versions, releases:priorVersions,
-        native_status:'restored',browser_status:'verified',browser_results:browserResults};
+        native_status:'restored',browser_status:browserStatus,native_recheck_status:nativeRecheckStatus,browser_results:browserResults};
     } catch (error) {
       return {status:'failed', stage, cause:safeCause(error),native_restored:restoredNative!==null,restored_native:restoredNative,
-        native_status:restoredNative?'restored':'unverified',browser_status:browserResults.length?'failed':'not-attempted',browser_results:browserResults};
+        native_status:restoredNative?'restored':'unverified',browser_status:browserStatus,native_recheck_status:nativeRecheckStatus,browser_results:browserResults};
     }
   }
   let publishStage = 'create-native';

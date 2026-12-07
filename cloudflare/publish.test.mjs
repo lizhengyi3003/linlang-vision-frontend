@@ -92,6 +92,7 @@ function fixture(options = {}) {
     const p = target.pathname.slice(prefix.length), script = '/workers/scripts/class-vision-edge';
     state.events.push(`${method} ${p}`);
     if (p === script+'/deployments' && method === 'GET') {
+      if(options.failFinalRestoreRead&&state.deploymentPosts.length>1&&state.health.includes(oldSha))throw new Error('synthetic-final-native-secret');
       if (options.interveneBeforePublish && state.uploaded && !state.deploymentPosts.length) state.active = structuredClone(other);
       if (options.stalePublishRead && state.deploymentPosts.length === 1 && !state.stalePublishObserved) {
         state.stalePublishObserved = true;
@@ -470,4 +471,61 @@ test('safe report and original cause formatters cannot serialize arbitrary error
     rollback:{status:'failed',cause:error,report:error.report},get public_health(){throw new Error('getter');}});
   assert.equal(safeCause(error).code,'UNCLASSIFIED');assert.equal(safe.cause.type,'TypeError');
   assert.doesNotMatch(JSON.stringify(safe),/synthetic-secret|\?token|headers|body|env/);
+});
+
+test('P2-2 allowed-looking report fields cannot retain boxed values or invoke conversion/serialization hooks',()=>{
+  let hooks=0;const boxed=value=>{const object=new String(value);object.toJSON=()=>{hooks++;return {token:'synthetic-report-secret'};};return object;};
+  const hostile={get [Symbol.toPrimitive](){hooks++;throw new Error('synthetic-coercion-secret');}};
+  for(const make of [boxed,()=>hostile,()=>Symbol('synthetic-symbol-secret')]){
+    assert.doesNotThrow(()=>{
+      const value=safePublishReport({release:make(sha),version_id:make(ids.next),deployment_id:make(ids.published),
+        previous:{deployment_id:make(ids.before),versions:[{version_id:make(ids.old),percentage:100}],releases:[{version_id:make(ids.old),release:make(oldSha)}]},
+        cause:{native:{expected_deployment_id:make(ids.before)},api:{method:'GET',path:make('/workers/scripts/class-vision-edge/settings')}},
+        rollback:{deployment_id:make(ids.restored),browser_results:[{release:make(oldSha),status:'verified'}]},public_health:{release:make(sha)}});
+      assert.equal(value.release,undefined);assert.equal(value.version_id,undefined);assert.doesNotMatch(JSON.stringify(value),/synthetic-/);
+    });
+  }assert.equal(hooks,0);
+});
+
+test('P2-3 all restored browsers remain verified when the final native ownership check detects takeover',async()=>{
+  const f=fixture({split:true,failNewHealth:true,interveneDuringRecovery:true});
+  await assert.rejects(f.run(),error=>{
+    assert.equal(error.report.rollback.status,'failed');assert.equal(error.report.rollback.stage,'recheck-native');
+    assert.equal(error.report.rollback.cause.code,'RESTORE_SUPERSEDED');assert.equal(error.report.rollback.browser_status,'verified');
+    assert.equal(error.report.rollback.native_recheck_status,'failed');assert.equal(error.report.rollback.native_status,'restored');
+    assert.ok(error.report.rollback.browser_results.every(v=>v.status==='verified'));return true;});
+  assert.equal(f.state.deploymentPosts.length,2);assert.equal(f.state.active.id,ids.intervening);
+  assert.deepEqual(f.state.deploymentPosts.map(v=>v.versions),[[{version_id:ids.next,percentage:100}],f.before.versions]);
+});
+
+test('P2-3 all restored browsers remain verified when the last native GET fails',async()=>{
+  const f=fixture({split:true,failNewHealth:true,failFinalRestoreRead:true});
+  await assert.rejects(f.run(),error=>{
+    assert.equal(error.report.rollback.status,'failed');assert.equal(error.report.rollback.stage,'recheck-native');
+    assert.equal(error.report.rollback.cause.code,'CLOUDFLARE_REQUEST_FAILED');assert.equal(error.report.rollback.browser_status,'verified');
+    assert.equal(error.report.rollback.native_recheck_status,'failed');assert.equal(error.report.rollback.native_status,'restored');
+    assert.ok(error.report.rollback.browser_results.every(v=>v.status==='verified'));return true;});
+  assert.equal(f.state.deploymentPosts.length,2);
+  assert.deepEqual(f.state.deploymentPosts.map(v=>v.versions),[[{version_id:ids.next,percentage:100}],f.before.versions]);
+});
+
+test('P2-2 report array overrides, accessors and nested toJSON hooks remain unused',()=>{
+  let hooks=0;const versions=[{version_id:ids.old,percentage:100}],codes=[10000];
+  for(const input of [versions,codes]){
+    Object.defineProperty(input,Symbol.iterator,{get(){hooks++;throw new Error('synthetic-iterator-secret');}});
+    input.slice=()=>{hooks++;throw new Error('synthetic-slice-secret');};input.toJSON=()=>{hooks++;return 'synthetic-json-secret';};
+  }
+  const safe=safePublishReport({previous:{versions},cause:{api:{method:'GET',path:'/workers/scripts/class-vision-edge/settings',error_codes:codes}}});
+  assert.equal(hooks,0);assert.deepEqual(safe.previous.versions,[{version_id:ids.old,percentage:100}]);
+  assert.deepEqual(safe.cause.api.error_codes,[10000]);assert.doesNotMatch(JSON.stringify(safe),/synthetic-/);
+});
+
+test('P2-2 malformed configuration primitives are rejected before conversion hooks or native reads',async()=>{
+  let hooks=0;const hostile={get [Symbol.toPrimitive](){hooks++;throw new Error('synthetic-configuration-secret');},
+    get trim(){hooks++;throw new Error('synthetic-trim-secret');}};
+  for(const key of ['CLOUDFLARE_API_TOKEN','GH_TOKEN','CLOUDFLARE_ACCOUNT_ID','RELEASE_SHA',
+    'SOURCE_DIST_ARTIFACT_ID','GITHUB_RUN_ATTEMPT','SOURCE_DIST_ARTIFACT_DIGEST']){
+    const f=fixture({env:{[key]:hostile}});await assert.rejects(f.run({operation:'prepare'}));
+    assert.equal(f.state.cfCalls,0);assert.equal(f.state.mainChecks,0);
+  }assert.equal(hooks,0);
 });

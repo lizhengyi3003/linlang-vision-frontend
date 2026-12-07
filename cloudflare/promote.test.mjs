@@ -99,14 +99,14 @@ test('DACL documents require the actual current owner and exclude other readers,
 });
 
 test('Windows probe uses stdin, fixed read-only command and minimal environment, never an ACL mutation',()=>{
-  let called=false;
-  assert.deepEqual(readWindowsAcl('synthetic-private-path',{environment:{SystemRoot:'C:/Windows',WINDIR:'C:/Windows',GH_TOKEN:'synthetic-secret'},
-    run:(exe,args,options)=>{called=true;assert.equal(exe,'powershell.exe');
+  let called=false;const systemFiles=syntheticSystemFiles();
+  assert.deepEqual(readWindowsAcl('synthetic-private-path',{trustedSystemDirectory:'C:\\Windows Root',systemFiles,environment:{SystemRoot:'C:/Windows',WINDIR:'C:/Windows',GH_TOKEN:'synthetic-secret'},
+    run:(exe,args,options)=>{called=true;assert.equal(exe,systemFiles.executable);
       assert.ok(args.includes('-NonInteractive'));assert.doesNotMatch(args.join(' '),/Set-Acl|icacls|Bypass|synthetic-private-path/);
       assert.equal(JSON.parse(options.input).path,'synthetic-private-path');assert.equal(options.env.GH_TOKEN,undefined);
       assert.equal(options.timeout,3000);return JSON.stringify(goodAcl());}}),goodAcl());
   assert.equal(called,true);
-  assert.throws(()=>readWindowsAcl('synthetic',{run:()=>{throw new Error('synthetic-secret');}}),/LOCAL_RECEIPT_ACL_UNVERIFIABLE/);
+  assert.throws(()=>readWindowsAcl('synthetic',{trustedSystemDirectory:'C:\\Windows Root',systemFiles,run:()=>{throw new Error('synthetic-secret');}}),/LOCAL_RECEIPT_ACL_UNVERIFIABLE/);
 });
 
 test('untrusted existing ancestry and unverifiable permissions stop before any file or child is created',async()=>{
@@ -222,4 +222,75 @@ test('initial journal capability failure never loads a candidate or invokes publ
     journalFactory:async()=>{throw new Error('LOCAL_RECEIPT_ACL_UNVERIFIABLE');},
     load:async()=>{touched=true;},publisher:async()=>{touched=true;}}),/ACL_UNVERIFIABLE/);
   assert.equal(touched,false);
+});
+
+function syntheticSystemFiles(systemRoot='C:\\Windows Root',missing=false){
+  const executable=systemRoot+'\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',seen=[];
+  return {executable,seen,lstatSync:path=>{seen.push(path);if(missing)throw new Error('MISSING_SYSTEM_HOST');
+    return {isSymbolicLink:()=>false,isFile:()=>path===executable,isDirectory:()=>path!==executable};},realpathSync:path=>path};
+}
+
+test('P2-1 Windows ACL host is a checked absolute system executable, independent of polluted PATH and CWD',()=>{
+  const systemFiles=syntheticSystemFiles();let executed=0;
+  assert.deepEqual(readWindowsAcl('synthetic-private-path',{trustedSystemDirectory:'C:\\Windows Root',systemFiles,
+    environment:{PATH:'C:\\attacker',SystemRoot:'C:\\attacker',WINDIR:'C:\\attacker'},
+    run:(exe,args,options)=>{executed++;assert.equal(exe,systemFiles.executable);assert.equal(options.cwd,'C:\\Windows Root');
+      assert.equal(options.env.PATH,undefined);assert.equal(options.env.SystemRoot,'C:\\Windows Root');
+      assert.ok(args.includes('-NoProfile'));return JSON.stringify(goodAcl());}}),goodAcl());
+  assert.equal(executed,1);assert.ok(systemFiles.seen.includes(systemFiles.executable));
+});
+
+test('P2-1 missing trusted executable stops before process execution, candidate load or native publisher',async()=>{
+  let executed=0,loaded=0,published=0;const f=memoryFs(),systemFiles=syntheticSystemFiles('C:\\Windows Root',true);
+  await assert.rejects(promoteLocal({env:{},input:{isTTY:true},output:{isTTY:true},
+    journalFactory:()=>createLocalJournal({...f.options,acl:path=>readWindowsAcl(path,{trustedSystemDirectory:'C:\\Windows Root',systemFiles,
+      run:()=>{executed++;return JSON.stringify(goodAcl());}})}),
+    load:async()=>{loaded++;throw new Error('UNEXPECTED_CANDIDATE_LOAD');},publisher:async()=>{published++;}}),/LOCAL_RECEIPT_ACL_UNVERIFIABLE/);
+  assert.deepEqual([executed,loaded,published],[0,0,0]);assert.equal(f.events.length,0);
+});
+
+test('P2-1 default system-root policy ignores ambient paths and rejects linked or changed executable identity',()=>{
+  let hooks=0,executed=0;const environment={get SystemRoot(){hooks++;throw new Error('polluted-root');},
+    get PATH(){hooks++;throw new Error('polluted-path');},PWD:'C:\\untrusted working directory'};
+  const systemFiles=syntheticSystemFiles('C:\\Windows');
+  readWindowsAcl('synthetic-private-path',{environment,systemFiles,run:(exe,_args,options)=>{
+    executed++;assert.equal(exe,'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe');
+    assert.equal(options.cwd,'C:\\Windows');return JSON.stringify(goodAcl());}});
+  assert.equal(hooks,0);assert.equal(executed,1);
+  for(const kind of ['link','identity','not-file']){
+    const bad=syntheticSystemFiles();
+    if(kind==='link')bad.lstatSync=()=>({isSymbolicLink:()=>true});
+    if(kind==='identity')bad.realpathSync=()=> 'C:\\untrusted\\powershell.exe';
+    if(kind==='not-file')bad.lstatSync=()=>({isSymbolicLink:()=>false,isFile:()=>false,isDirectory:()=>true});
+    assert.throws(()=>readWindowsAcl('synthetic',{trustedSystemDirectory:'C:\\Windows Root',systemFiles:bad,
+      run:()=>{executed++;throw new Error('MUST_NOT_EXECUTE');}}),/ACL_UNVERIFIABLE/);
+  }assert.equal(executed,1);
+});
+
+test('P2-2 private receipts reject boxed provenance and digest hooks without calling or serializing them',async()=>{
+  let hooks=0;const boxed=value=>{const object=new String(value);object.toJSON=()=>{hooks++;return {token:'synthetic-private-secret'};};return object;};
+  const f=memoryFs(),journal=await createLocalJournal(f.options);
+  await journal.snapshot({phase:'verified-github-candidate',release:boxed(sha),provenance:{
+    preparation_run_id:boxed('42'),artifact_id:boxed('43'),artifact_digest:boxed('sha256:'+'d'.repeat(64))}});
+  const result=await journal.finalize({publication_status:'failed',release:boxed(sha),result:{release:boxed(sha)}});
+  assert.equal(hooks,0);assert.doesNotMatch(f.text(journal.receipt)+f.text(result.summary),/synthetic-private-secret/);
+});
+
+test('P2-2 hostile conversion fields cannot replace the frozen original primary',async()=>{
+  let hooks=0;const hostile={get [Symbol.toPrimitive](){hooks++;throw new Error('synthetic-conversion-secret');},
+    toJSON(){hooks++;throw new Error('synthetic-json-secret');}};
+  const primary=new Error('synthetic-original-secret');primary.report={release:hostile,version_id:hostile,
+    rollback:{deployment_id:hostile},cause:{api:{method:'GET',path:hostile}}};Object.freeze(primary);
+  await assert.rejects(promoteLocal(localArgs(memoryJournal(),{load:async()=>{throw primary;}})),error=>error===primary);
+  assert.equal(hooks,0);assert.doesNotMatch(JSON.stringify(promotionResultFor(primary)),/synthetic-(?:conversion|json|original)-secret/);
+});
+
+test('P2-2 receipt arrays are copied by own data slots, never by input iterator or array overrides',async()=>{
+  let hooks=0;const errors=['LOCAL_RECEIPT_IO_FAILED'];
+  Object.defineProperty(errors,Symbol.iterator,{get(){hooks++;throw new Error('synthetic-iterator-secret');}});
+  errors.filter=()=>{hooks++;throw new Error('synthetic-array-secret');};errors.toJSON=()=>{hooks++;return 'synthetic-json-secret';};
+  const f=memoryFs(),journal=await createLocalJournal(f.options);
+  const result=await journal.finalize({publication_status:'failed',evidence_errors:errors});
+  assert.equal(hooks,0);assert.deepEqual(result.evidence_errors,['LOCAL_RECEIPT_IO_FAILED']);
+  assert.doesNotMatch(f.text(journal.receipt)+f.text(result.summary),/synthetic-(?:iterator|array|json)-secret/);
 });
