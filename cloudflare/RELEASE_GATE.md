@@ -43,7 +43,7 @@ prepare-only 是受信 main 代码约束，不是 Cloudflare 权限隔离。现�
 - 状态必须 200、真实 JSON、最多 4096 字节，符合现有完整 schema。
 - 任意 cf-mitigated: challenge 都立即失败，不等待通过挑战后将它算成功。
 - HOME 不可达、模型未就绪及 stale 状态仍是合法网站状态；此门禁不声称验证了 GPU 或业务功能。
-- 首轮机器检查后，操作员须在终端核对 SHA、candidate version、准备 artifact digest 和当前 deployment ID，再查看可见页面并输入 CONFIRM 加完整 SHA。随后重新取页面与状态，避免确认过期画面。
+- 首轮机器检查后，操作员须在终端核对单独显示的完整 SHA、candidate version、准备 artifact digest 和当前 deployment ID，再查看可见页面并只输入 `CONFIRM`。无需手输 SHA；随后仍重新取页面与状态，避免确认过期画面。
 
 这是一项受信操作员的人工确认，不是浏览器远程证明，也不能保证所有网络、地区或其他用户路径都可用。
 
@@ -85,17 +85,19 @@ prepare-only 是受信 main 代码约束，不是 Cloudflare 权限隔离。现�
 
 ## 人工确认提示与有限诊断
 
-控制器把完整的 `CONFIRM`、一个半角空格及全部 40 位 SHA 独立显示为一行。只在本次仍有效的 helper 提示处一次输入整行、再按一次 Enter；不要先提交裸关键字、空行、代码围栏或额外空白。回到 `PS>` 说明这次控制器已结束，那里输入相同文字只会作为 PowerShell 命令执行，不能补交已结束的确认。
+按用户明确要求，人工确认简化为只输入基本字符串 `CONFIRM`，再按一次 Enter。完整 40 位目标 SHA 在终端单独醒目显示，仅供核对，不需要输入或粘贴。当前 main/controller、candidate source/native version 和本次 active deployment 的内部绑定仍在真实提示前后严格核验；关键词简化不允许确认另一个目标。
 
-判断仍是原字符串的单次精确比较：不 trim、不 Unicode/case 归一化、不清空或跳过缓冲行、不重问、不缩短 SHA。超时、取消、真正输入异常及 owned restore 语义不变。诊断和提示清晰度改进不是已证运行时缺陷的修复，也不保证解决某次未被记录的现场输入问题。
+只在本次仍有效的 `Confirmation keyword` 提示处输入一次 `CONFIRM`；大小写必须完全一致，不加 SHA、空格、代码围栏或其它字符，不先提交空行。旧 `CONFIRM <SHA>` 整行在新契约中拒绝。回到 `PS>` 说明控制器已结束，不能补交已结束的确认。旧 approval、carrier 和历史回执原样保留；未来新窗口的载体提示也必须使用新的关键词说明，不能复用旧载体或旧窗口。
+
+判断是原输入与关键词 `CONFIRM` 的单次精确比较：不 trim、不 Unicode/case 归一化、不清空或跳过缓冲行、不重问；内部绑定仍使用完整 SHA。超时、取消、真正输入异常及 owned restore 语义不变。关键词简化是用户要求的交互变更，不是已证运行时缺陷的修复，也不保证解决某次未被记录的现场输入问题。
 
 `prompted` 是原状态标记，早于 readline 构造；新增 `operator-diagnostic` 进度只标 `interface-initializing`、`question-initialized`、`answer-returned`，异常时为 `input-timeout/input-failed`。`question-initialized` 仅代表同步 `question()` 调用已返回其 Promise，不保证该 Promise 尚未完成，不代表屏幕物理显示或人已看到。所有 elapsed 都是有上限的单调程序间隔，不用于推测按键时刻或操作者意图。
 
-唯一返回行先检查原始基本类型，再生成有限字段：`input_type`、`expected_length:48`、最多 4096 的 `received_length`、`length_capped/scan_complete`，及 `empty/control/non_ascii/outer_whitespace/exact_match` 布尔。只扫描最多 4096 个 UTF-16 code units；若扫描截断，未观察到的 control/non_ascii 省略而非报 false。control 包含 C0、DEL/C1；outer_whitespace 只检查原行首尾的空白标志，不修改原行。elapsed 最多 900000ms（15 分钟）。非字符串不读取 length、转换或其它成员，精确匹配仍失败。
+唯一返回行先检查原始基本类型，再生成有限字段：`input_type`、`expected_length:7`、最多 4096 的 `received_length`、`length_capped/scan_complete`，及 `empty/control/non_ascii/outer_whitespace/exact_match` 布尔。只扫描最多 4096 个 UTF-16 code units；若扫描截断，未观察到的 control/non_ascii 省略而非报 false。control 包含 C0、DEL/C1；outer_whitespace 只检查原行首尾的空白标志，不修改原行。elapsed 最多 900000ms（15 分钟）。非字符串不读取 length、转换或其它成员，精确匹配仍失败。
 
 ### 独立的 15 分钟人工确认预算
 
-人工确认的单次 question 使用完整 `900000ms`，严格大于 10 分钟，从本机 helper 设置输入超时信号起算；此前初始化、导航和机器核验不扣除这 15 分钟。它不代表物理显示或操作者看到提示的时刻。提示同时显示等待分钟数，仍只收一次整行精确的 `CONFIRM` 加空格和完整 40 位 SHA；不跳空行、不重问、不自动确认。
+人工确认的单次 question 使用完整 `900000ms`，严格大于 10 分钟，从本机 helper 设置输入超时信号起算；此前初始化、导航和机器核验不扣除这 15 分钟。它不代表物理显示或操作者看到提示的时刻。提示同时显示等待分钟数，只收一次精确关键词 `CONFIRM`；不跳空行、不重问、不自动确认，完整 SHA 仅显示并参与内部核验。
 
 机器检查仍是短预算。默认准备检查最多 90 秒、人工输入最多 900 秒、确认后新页面和状态检查最多 90 秒；单个 promotion 浏览器核验的总上限在开始时固定为这三项之和，即 1080 秒（18 分钟），不随重试或阶段切换重新累计。导航、响应读取和状态请求保留原来的短超时，不因为人工等待而放大到 15 分钟。preflight 和 rollback 不进入人工阶段，仍只有原机器检查预算。发布器其它网络请求和恢复流程的既有限额不变；18 分钟不是整个操作系统进程/全部回退的端到端硬上限。
 
@@ -119,6 +121,8 @@ prepare-only 是受信 main 代码约束，不是 Cloudflare 权限隔离。现�
 | `published-evidence-incomplete` | 发布验证已经通过，但日志、关闭、控制台进度或摘要有故障；保留实际 source/version/deployment 事实，**不能解释成未上线或已回退** |
 | `publication-not-verified` | 本次没有得到发布验证成功；须分别看 primary、原生归属和回退结果，不能据此假定网站当前版本 |
 | `summary_persisted` | 摘要文件是否成功写完、同步、关闭和改名；`false` 时不要把 `.pending` 当终态 |
+
+只有最终 summary 成功持久化才能报告摘要完整；JSONL 中 `publication-outcome.evidence_errors:[]` 写于 finalize 前，不能作为这项证明。0 字节 `.pending` 只说明独占临时文件已创建、未完成内容写入，既可能发生于随后的私有路径/权限验证，也可能是首次写入失败，不能据此确定现场根因。离线注入覆盖两条失败路径，都必须保留实际 publication/rollback 事实、标记 evidence incomplete 与 `autoRetryAllowed:false`。未知原因不通过修改 ACL、放宽验证/配额或清理旧 `.pending` 来掩盖；已有现场文件不覆盖或删除。
 | `autoRetryAllowed:false` | 所有终态都禁止包装器或调用者据退出失败自动重放提升 |
 
 `published-evidence-incomplete` 的 CLI 仍以非零退出。import 调用会抛出固定 `LOCAL_PUBLISHED_EVIDENCE_INCOMPLETE`，其 `.report` 明示上述契约；原始领域失败则保留同一异常对象，可用 `promotionResultFor(error)` 取本次安全终态。冻结的异常对象也不要求修改。调用者不得按“非零=未发布”补发，也不得把日志错误包装成回退成功。
