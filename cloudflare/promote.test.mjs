@@ -1,6 +1,6 @@
 import test, {after} from 'node:test';
 import assert from 'node:assert/strict';
-import {resolve,dirname,join} from 'node:path';
+import {resolve,dirname,join,sep} from 'node:path';
 import {constants} from 'node:fs';
 import {promoteLocal,promotionResultFor,createLocalJournal,verifyWindowsAcl,readWindowsAcl,
   verifyPrivateReceiptPath,confirmVisibleRelease,RECEIPT_LIMITS} from './promote.mjs';
@@ -293,4 +293,118 @@ test('P2-2 receipt arrays are copied by own data slots, never by input iterator 
   const result=await journal.finalize({publication_status:'failed',evidence_errors:errors});
   assert.equal(hooks,0);assert.deepEqual(result.evidence_errors,['LOCAL_RECEIPT_IO_FAILED']);
   assert.doesNotMatch(f.text(journal.receipt)+f.text(result.summary),/synthetic-(?:iterator|array|json)-secret/);
+});
+
+function dedicatedMemoryFs(){
+  const f=memoryFs({shortWrite:true}),dedicated=join(dirname(f.base),'synthetic dedicated receipt base');
+  f.nodes.set(dedicated,{directory:true,mode:0o700,uid:123});
+  const env={LOCALAPPDATA:f.base,CLASS_RELEASE_RECEIPT_BASE:dedicated};
+  return {...f,dedicated,env,options:{...f.options,env}};
+}
+
+test('dedicated base: explicit private root is selected without changing the legacy root or environment',async()=>{
+  const f=dedicatedMemoryFs();Object.freeze(f.env);
+  const journal=await createLocalJournal(f.options);
+  const expected=join(f.dedicated,'ClassVision','release-control');
+  assert.ok(journal.receipt.startsWith(expected+sep));
+  await journal.snapshot({phase:'initialized'});
+  const final=await journal.finalize({publication_status:'not-attempted',operator_state:'not_reached'});
+  assert.equal(final.complete,true);assert.equal(JSON.parse(f.text(final.summary)).summary_persisted,true);
+  assert.equal(f.nodes.has(join(expected,'frontend-promotion.lock')),false);
+  assert.equal(f.nodes.has(join(f.base,'ClassVision')),false);
+  assert.equal(f.env.LOCALAPPDATA,f.base);assert.equal(f.env.CLASS_RELEASE_RECEIPT_BASE,f.dedicated);
+  assert.ok(Buffer.byteLength(f.text(journal.receipt))<=RECEIPT_LIMITS.journalBytes);
+  assert.ok(Buffer.byteLength(f.text(final.summary))<=RECEIPT_LIMITS.summaryBytes);
+});
+
+test('dedicated base: absence retains the original LOCALAPPDATA default',async()=>{
+  const f=memoryFs(),journal=await createLocalJournal(f.options);
+  assert.ok(journal.receipt.startsWith(join(f.base,'ClassVision','release-control')+sep));
+  const final=await journal.finalize({publication_status:'not-attempted'});assert.equal(final.complete,true);
+});
+
+test('dedicated base: canonical alternate separator syntax does not read the unused legacy base',async()=>{
+  const f=dedicatedMemoryFs();let legacyReads=0;
+  const env={CLASS_RELEASE_RECEIPT_BASE:f.dedicated.replaceAll('\\','/'),get LOCALAPPDATA(){legacyReads++;throw Error('UNUSED_LEGACY_ROOT');}};
+  const journal=await createLocalJournal({...f.options,env});
+  assert.ok(journal.receipt.startsWith(join(f.dedicated,'ClassVision','release-control')+sep));
+  assert.equal(legacyReads,0);const final=await journal.finalize({publication_status:'not-attempted'});assert.equal(final.complete,true);
+});
+
+test('dedicated base: invalid present values refuse before IO, load, browser or publisher without fallback',async()=>{
+  let hooks=0;const f=dedicatedMemoryFs();
+  const hostile={get [Symbol.toPrimitive](){hooks++;throw Error('synthetic-coercion-secret');},toJSON(){hooks++;throw Error('synthetic-json-secret');}};
+  const invalid=[undefined,null,'',false,0,{},new String(f.dedicated),hostile,Symbol('bad'),
+    'relative-root','.'+sep+'relative',f.dedicated+sep+'child'+sep+'..',f.dedicated+sep,
+    f.dedicated+'\ncontrol',f.dedicated+'\x00bad',f.dedicated+'x'.repeat(32768),resolve(sep)];
+  if(process.platform==='win32')invalid.push('C:relative','\\\\server\\share','\\rooted','C:\\private.','C:\\private ','C:\\private:stream','C:\\private*');
+  for(const value of invalid){
+    const counters={io:0,load:0,browser:0,publisher:0,legacy:0};
+    const env={CLASS_RELEASE_RECEIPT_BASE:value,get LOCALAPPDATA(){counters.legacy++;throw Error('MUST_NOT_FALLBACK');}};
+    const io={async lstat(){counters.io++;throw Error('MUST_NOT_TOUCH_IO');}};
+    await assert.rejects(promoteLocal({env,input:{isTTY:true},output:{isTTY:true},
+      journalFactory:()=>createLocalJournal({...f.options,env,io}),load:async()=>{counters.load++;},
+      loadChromium:async()=>{counters.browser++;},publisher:async()=>{counters.publisher++;}}),
+      error=>error.code==='LOCAL_RECEIPT_PATH_UNTRUSTED');
+    assert.deepEqual(counters,{io:0,load:0,browser:0,publisher:0,legacy:0});
+  }assert.equal(hooks,0);
+});
+
+test('dedicated base: own or inherited accessor options are rejected without invoking a getter',async()=>{
+  let hooks=0;const f=dedicatedMemoryFs();
+  const own={LOCALAPPDATA:f.base,get CLASS_RELEASE_RECEIPT_BASE(){hooks++;return f.dedicated;}};
+  const inherited=Object.create({get CLASS_RELEASE_RECEIPT_BASE(){hooks++;return f.dedicated;}});inherited.LOCALAPPDATA=f.base;
+  for(const env of [own,inherited])await assert.rejects(createLocalJournal({...f.options,env}),error=>error.code==='LOCAL_RECEIPT_PATH_UNTRUSTED');
+  assert.equal(hooks,0);assert.equal(f.events.length,0);
+});
+
+test('dedicated base: linked or untrusted existing roots stop without creating a legacy fallback',async()=>{
+  for(const kind of ['linked','untrusted','missing']){
+    const f=dedicatedMemoryFs();
+    if(kind==='linked')f.nodes.get(f.dedicated).link=true;
+    if(kind==='missing')f.nodes.delete(f.dedicated);
+    if(kind==='untrusted')f.options.acl=async()=>{const acl=goodAcl();acl.access.push({sid:'S-1-1-0',allow:true,rights:1,applies:true});return acl;};
+    const calls={load:0,browser:0,publisher:0};
+    await assert.rejects(promoteLocal({env:f.env,input:{isTTY:true},output:{isTTY:true},journalFactory:()=>createLocalJournal(f.options),
+      load:async()=>{calls.load++;},loadChromium:async()=>{calls.browser++;},publisher:async()=>{calls.publisher++;}}));
+    assert.deepEqual(calls,{load:0,browser:0,publisher:0});
+    assert.equal(f.nodes.has(join(f.base,'ClassVision')),false);assert.equal(f.nodes.has(join(f.dedicated,'ClassVision')),false);
+    assert.equal(f.events.length,0);
+  }
+});
+
+test('dedicated base: selecting another root does not weaken exclusive lock or terminal budgets',async()=>{
+  const f=dedicatedMemoryFs(),journal=await createLocalJournal(f.options);
+  await assert.rejects(createLocalJournal(f.options));
+  for(let n=0;n<RECEIPT_LIMITS.progressRecords+2;n++)journal.observe({phase:'browser-diagnostic',diagnostic:{kind:'progress',stage:'navigation'}});
+  const final=await journal.finalize({publication_status:'not-attempted'});
+  assert.equal(final.complete,false);assert.ok(final.evidence_errors.includes('LOCAL_RECEIPT_BUDGET_EXCEEDED'));
+  assert.ok(Buffer.byteLength(f.text(journal.receipt))<=RECEIPT_LIMITS.journalBytes);
+  assert.equal(f.nodes.has(join(f.dedicated,'ClassVision','release-control','frontend-promotion.lock')),false);
+});
+
+test('dedicated base: synthetic launch preserves real LOCALAPPDATA and filters the new option plus tokens',async()=>{
+  const f=dedicatedMemoryFs(),env=Object.freeze({...f.env,GH_TOKEN:'synthetic-gh-token',CLOUDFLARE_API_TOKEN:'synthetic-cf-token'});
+  let launched=0,loaded=0;const handlers={};
+  const offline={site:'online',home:'unreachable',api:'unavailable',models:{face:'unknown',object:'unknown'},camera:'offline',checked_at:null,age_ms:null,stale:true};
+  const page={on:(name,fn)=>{handlers[name]=fn;},async goto(url){
+    for(const [kind,type] of [['script','application/javascript'],['stylesheet','text/css']])handlers.response({
+      request:()=>({resourceType:()=>kind,redirectedFrom:()=>null}),url:()=> 'https://vision.feichuan.ltd/assets/'+kind,status:()=>200,
+      headerValue:async key=>key==='content-type'?type:null});
+    return {status:()=>200,url:()=>url,request:()=>({redirectedFrom:()=>null}),headerValue:async key=>({'content-type':'text/html','x-class-release':sha,'content-security-policy':"default-src 'self'"}[key]||null)};
+  },waitForFunction:async()=>{},evaluate:async()=>({status:200,media:'application/json',data:offline})};
+  const context={route:async()=>{},newPage:async()=>page,close:async()=>{}};
+  const chromium={async launch(config){launched++;assert.equal(config.channel,'msedge');assert.equal(config.headless,false);
+    assert.equal(config.env.LOCALAPPDATA,f.base);assert.equal(config.env.CLASS_RELEASE_RECEIPT_BASE,undefined);
+    assert.equal(config.env.GH_TOKEN,undefined);assert.equal(config.env.CLOUDFLARE_API_TOKEN,undefined);
+    return {newContext:async()=>context,close:async()=>{}};}};
+  const outcome=await promoteLocal(localArgs(null,{env,
+    journalFactory:({env:incoming})=>createLocalJournal({...f.options,env:incoming}),
+    load:async({token})=>{loaded++;assert.equal(token,env.GH_TOKEN);return {candidate:{release:sha,version_id:version,source_dist:{artifact_digest:'sha256:'+'b'.repeat(64)},previous:{deployment_id:deployment}},provenance:{artifact_digest:'sha256:'+'c'.repeat(64)}};},
+    loadChromium:async()=>chromium,publisher:async options=>{
+      assert.equal(options.env.LOCALAPPDATA,f.base);assert.equal(options.env.GH_TOKEN,env.GH_TOKEN);
+      const checked=await options.releaseCheck({origin:'https://vision.feichuan.ltd',sha,purpose:'preflight'});assert.equal(checked.verified,true);
+      return {status:'verified',release:sha,deployment_id:deployment};}}));
+  assert.equal(loaded,1);assert.equal(launched,1);assert.ok(outcome.receipt.startsWith(join(f.dedicated,'ClassVision','release-control')+sep));
+  assert.equal(env.LOCALAPPDATA,f.base);assert.equal(env.CLASS_RELEASE_RECEIPT_BASE,f.dedicated);
 });
