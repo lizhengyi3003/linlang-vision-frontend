@@ -83,6 +83,20 @@ prepare-only 是受信 main 代码约束，不是 Cloudflare 权限隔离。现�
 
 日志配置源码变更仍属于 controller 变更：普通合入后使用新 main 的成功 CI 和正常 prepare-only 产生全新 inactive 候选，不把新控制器配给旧 ca2/23718 候选，不复用旧 CONFIRM。实际 Edge、人工确认及切流仍需独立的新用户窗口。
 
+## 人工确认提示与有限诊断
+
+控制器把完整的 `CONFIRM`、一个半角空格及全部 40 位 SHA 独立显示为一行。只在本次仍有效的 helper 提示处一次输入整行、再按一次 Enter；不要先提交裸关键字、空行、代码围栏或额外空白。回到 `PS>` 说明这次控制器已结束，那里输入相同文字只会作为 PowerShell 命令执行，不能补交已结束的确认。
+
+判断仍是原字符串的单次精确比较：不 trim、不 Unicode/case 归一化、不清空或跳过缓冲行、不重问、不缩短 SHA。超时、取消、真正输入异常及 owned restore 语义不变。诊断和提示清晰度改进不是已证运行时缺陷的修复，也不保证解决某次未被记录的现场输入问题。
+
+`prompted` 是原状态标记，早于 readline 构造；新增 `operator-diagnostic` 进度只标 `interface-initializing`、`question-initialized`、`answer-returned`，异常时为 `input-timeout/input-failed`。`question-initialized` 仅代表同步 `question()` 调用已返回其 Promise，不保证该 Promise 尚未完成，不代表屏幕物理显示或人已看到。所有 elapsed 都是有上限的单调程序间隔，不用于推测按键时刻或操作者意图。
+
+唯一返回行先检查原始基本类型，再生成有限字段：`input_type`、`expected_length:48`、最多 4096 的 `received_length`、`length_capped/scan_complete`，及 `empty/control/non_ascii/outer_whitespace/exact_match` 布尔。只扫描最多 4096 个 UTF-16 code units；若扫描截断，未观察到的 control/non_ascii 省略而非报 false。control 包含 C0、DEL/C1；outer_whitespace 只检查原行首尾的空白标志，不修改原行。elapsed 最多 90000ms。非字符串不读取 length、转换或其它成员，精确匹配仍失败。
+
+诊断只按有界自有数据槽投影到新的基本值对象，不执行访问器、Proxy trap、toJSON 或转换钩子，不保存原文、片段、hash、任意输入键、异常 message/stack。stdout 只在 helper 完成原 finally 关闭尝试后打印同样重新投影的最终诊断，不在 question 等待期间打印；关闭失败仍保留原异常语义；私有 journal 保留各阶段，summary 的可选 `confirmation_diagnostic` 保存最后一条安全投影。缺诊断不覆盖 primary；真正回执 I/O/输出故障沿既有 evidence-incomplete 约定处理，不增加 CF 动作或重试。RECEIPT_LIMITS、终态保留、TTY/Edge/challenge、原生归属和所有 0/1/2 POST 路径不变。观察者仅是同步受信 JS 观测接口，任意 thenable 不被读取或吸收；普通原生 Promise 的拒绝作有界收口，不是 CLI 配置入口。
+
+这是控制器源码变更；source review、exact-head CI、普通合入后的 main CI 与全新 inactive candidate 必须分别完成。既往窗口、旧候选或旧 CONFIRM 不可复用，实际切流仍须新的具体人类窗口及本人最终确认。
+
 ## 持久失败回执与退出契约
 
 `promoteLocal()` 的 import 调用和 CLI 使用同一生命周期。在读取候选、核工作树或加载浏览器模块之前，先建立私有日志及串行锁并同步初始记录；候选读取失败也走失败记录和关闭流程。返回/抛错前同步日志，关闭文件并尝试写入独立的 `.jsonl.result.json` 摘要。不能把控制台最后一行当成唯一证据。
