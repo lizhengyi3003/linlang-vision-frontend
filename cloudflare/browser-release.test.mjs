@@ -256,7 +256,7 @@ test('P2-4 helper bridge keeps ordinary input failures, rejections and confirmed
       confirm:()=>confirmVisibleRelease({release:sha,timeoutMs:100,input:{},output:{},observe:value=>{actual=value;states.push(value);},
         terminalFactory:()=>({close:()=>{},question:async()=>{
           if(kind==='input_failed'){const error=new Error('synthetic-input-secret');error.name='AbortError';throw error;}
-          return kind==='rejected'?'NO':'CONFIRM '+sha;}})})});
+          return kind==='rejected'?'NO':'CONFIRM';}})})});
     await assert.rejects(f.verify({origin,sha}),error=>{
       assert.equal(error.browserDiagnostic.operator_state,kind);assert.equal(error.browserDiagnostic.after_confirmation,kind==='confirmed');
       assert.equal(error.browserDiagnostic.deadline_exhausted,false);assert.doesNotMatch(JSON.stringify(error.browserDiagnostic),/synthetic-input-secret/);return true;});
