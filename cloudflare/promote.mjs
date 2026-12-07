@@ -15,6 +15,7 @@ import {createBrowserReleaseVerifier,safeBrowserDiagnostic,OPERATOR_CONFIRMATION
 import {publishFrontend,safeCause,safePublishReport} from './publish.mjs';
 
 const SHA=/^[a-f0-9]{40}$/,UUID=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const CONFIRMATION_KEYWORD='CONFIRM';
 const own=(v,k)=>{try{const d=Object.getOwnPropertyDescriptor(v||{},k);return d&&'value'in d?d.value:undefined;}catch{return undefined;}};
 const textMatches=(pattern,value)=>typeof value==='string'&&pattern.test(value);
 const ownItems=(value,limit)=>{const result=[],length=own(value,'length');
@@ -37,7 +38,7 @@ export function safeConfirmationDiagnostic(value){
   const clean={schema:1,stage},type=own(value,'input_type');
   if(typeof type==='string'&&confirmationTypes.has(type))clean.input_type=type;
   const length=own(value,'received_length');if(typeof length==='number'&&Number.isSafeInteger(length)&&length>=0&&length<=confirmationLineLimit)clean.received_length=length;
-  if(own(value,'expected_length')===48)clean.expected_length=48;
+  if(own(value,'expected_length')===CONFIRMATION_KEYWORD.length)clean.expected_length=CONFIRMATION_KEYWORD.length;
   const elapsed=own(value,'elapsed_ms');if(typeof elapsed==='number'&&Number.isSafeInteger(elapsed)&&elapsed>=0&&elapsed<=confirmationElapsedLimit)clean.elapsed_ms=elapsed;
   for(const key of ['empty','control','non_ascii','outer_whitespace','exact_match','length_capped','scan_complete']){
     const flag=own(value,key);if(typeof flag==='boolean')clean[key]=flag;
@@ -50,7 +51,7 @@ const whitespaceCode=code=>code>=9&&code<=13||code===32||code===160||code===5760
 // No input fragment, hash, string conversion or property of nonstrings is used.
 export function confirmationAnswerDiagnostic(answer,release,elapsedMs){
   if(!textMatches(SHA,release))return undefined;
-  const value={stage:'answer-returned',input_type:answer===null?'null':typeof answer,expected_length:48,elapsed_ms:confirmationElapsed(elapsedMs)};
+  const value={stage:'answer-returned',input_type:answer===null?'null':typeof answer,expected_length:CONFIRMATION_KEYWORD.length,elapsed_ms:confirmationElapsed(elapsedMs)};
   if(typeof answer==='string'){
     const length=answer.length,scan=Math.min(length,confirmationLineLimit);let control=false,nonAscii=false;
     for(let index=0;index<scan;index++){const code=answer.charCodeAt(index);if(code<=31||code>=127&&code<=159)control=true;if(code>127)nonAscii=true;}
@@ -265,7 +266,7 @@ export function requireCleanRelease(sha,{git=(...args)=>execFileSync('git',['-C'
 }
 export async function confirmVisibleRelease({release,timeoutMs,input,output,terminalFactory=createInterface,observe=()=>{},onDiagnostic=()=>{}}){
   if(!textMatches(SHA,release))throw problem('LOCAL_RELEASE_SHA_REQUIRED');
-  const signal=AbortSignal.timeout(timeoutMs),started=performance.now(),expected='CONFIRM '+release;let terminal,primary;
+  const signal=AbortSignal.timeout(timeoutMs),started=performance.now(),expected=CONFIRMATION_KEYWORD;let terminal,primary;
   const elapsed=()=>confirmationElapsed(performance.now()-started);
   const emit=value=>{
     const clean=safeConfirmationDiagnostic(value);if(!clean)return;
@@ -281,9 +282,10 @@ export async function confirmVisibleRelease({release,timeoutMs,input,output,term
   try{
     terminal=terminalFactory({input,output});
     const waiting=terminal.question('Confirm the visible site is correct, not a challenge/error page.\n'+
+      'Target release SHA (display only):\n'+release+'\n'+
       'Human confirmation wait: '+(timeoutMs/60000)+' minutes for this one question.\n'+
-      'At THIS prompt, type the entire line below and press Enter ONCE:\n'+expected+'\n'+
-      'Do not submit CONFIRM alone. PS> means the controller is already finished.\nFull-line confirmation: ',{signal});
+      'At THIS prompt, type CONFIRM only and press Enter ONCE:\n'+expected+'\n'+
+      'Do not append the SHA or spaces. PS> means the controller is already finished.\nConfirmation keyword: ',{signal});
     // This marks the synchronous question() call returning, not physical
     // rendering, a pending answer or proof that a person saw the prompt.
     emit({stage:'question-initialized',elapsed_ms:elapsed()});
