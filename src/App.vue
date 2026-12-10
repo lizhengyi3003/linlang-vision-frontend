@@ -17,6 +17,12 @@ import Administration from './Administration.vue'
 import Home from './Home.vue'
 import FeatureUnavailable from './FeatureUnavailable.vue'
 import SystemFooter from './SystemFooter.vue'
+import ScreeningProgress from './ScreeningProgress.vue'
+import ScreeningResults from './ScreeningResults.vue'
+import ScreeningHistory from './ScreeningHistory.vue'
+import TaskDetail from './TaskDetail.vue'
+import { createScreeningRouteState, screeningNavigationTarget } from './screeningRouteState'
+import type { ScreeningRouteIntent } from './screeningRouteState'
 import packageInfo from '../package.json'
 import { parseHomeHash, resolveHomeRoute } from './homeRoutes'
 import type { HomeCountsSummary, HomeEntry } from './homeTypes'
@@ -58,6 +64,8 @@ let historySession = 'home-' + Date.now() + '-' + Math.random().toString(36).sli
 const historyKey = '__linlangNavigation'
 const navigation = [
   { id: 'home', label: '业务首页', icon: LayoutDashboard, grades: [] },
+  { id: 'screening', label: '智能筛查', icon: ScanFace, grades: [], displayOnly: true },
+  { id: 'screening-history', label: '筛查历史', icon: ClipboardList, grades: [], displayOnly: true },
   { id: 'dashboard', label: '实时总览', icon: LayoutDashboard, grades: ['camera.read'] },
   { id: 'records', label: '识别档案', icon: ContactRound, grades: ['subjects.read'] },
   { id: 'alerts', label: '告警复核', icon: Siren, grades: ['alerts.read'] },
@@ -65,7 +73,7 @@ const navigation = [
   { id: 'administration', label: '账号与权限', icon: ShieldCheck, grades: ['accounts.manage', 'roles.manage'] },
   { id: 'audit', label: '审计日志', icon: ClipboardList, grades: ['audit.read'] },
 ]
-const visible = computed(() => navigation.filter(item => item.id === 'home' || item.grades.some(can)))
+const visible = computed(() => navigation.filter(item => item.id === 'home' || item.displayOnly || item.grades.some(can)))
 const routeContext = computed(() => ({ user: user.value,
   authenticated: connection.auth === 'authenticated' && !connection.locked,
   service: connection.phase, revalidating: connection.revalidating }))
@@ -73,6 +81,15 @@ const route = computed(() => resolveHomeRoute(navState.value.accepted.hash, rout
 const current = computed(() => { const resolved = route.value; return resolved.ok ? navigation.find(item => item.id === resolved.route.id) : undefined })
 const page = computed(() => route.value.ok && route.value.state === 'available' ? route.value.route.id : null)
 const homeRoute = computed(() => route.value.ok && route.value.route.id === 'home')
+const screeningState = computed(() => createScreeningRouteState(routeContext.value, navState.value.accepted.hash,
+  JSON.stringify([identityVersion.value, authorityEpoch, connection.generation, connection.auth, connection.locked]),
+  String(navState.value.sequence)))
+const screeningEntries = computed(() => page.value === 'screening' || page.value === 'screening-history' ? [screeningState.value] : [])
+function navigateScreening(intent: ScreeningRouteIntent) {
+  if (disposed) return
+  const target = screeningNavigationTarget(screeningState.value, intent)
+  if (target) navigate(target)
+}
 const navigationBusy = computed(() => !!navState.value.pending || !!navState.value.traversal)
 const renderedDialogs = computed(() => {
   const intent = navState.value.pending
@@ -475,6 +492,26 @@ onBeforeUnmount(() => {
         <div :inert="!businessReady || connection.revalidating || navigationBusy" :aria-hidden="!businessReady || connection.revalidating || navigationBusy">
         <Home v-if="homeRoute" :user="user" :authenticated="routeContext.authenticated" :service="connection.phase"
           :revalidating="connection.revalidating" :counts="homeCounts" :allow-summary-refresh="false" @navigate="navigate" @explain="explain" />
+        <section v-else-if="page === 'screening' || page === 'screening-history'" class="screening-pages" aria-label="智能筛查工作区">
+          <template v-for="entry in screeningEntries" :key="entry.key">
+            <nav class="screening-tabs" aria-label="筛查页面">
+              <button v-for="mode in (['images', 'video', 'camera'] as const)" :key="mode" class="button" type="button"
+                :aria-current="page === 'screening' && entry.mode === mode ? 'page' : undefined"
+                @click="navigateScreening({ key: entry.key, target: '#screening?mode=' + mode })">{{ { images: '静态图片', video: '视频抽帧', camera: '网络摄像来源' }[mode] }}</button>
+              <button class="button" type="button" :aria-current="page === 'screening-history' && !entry.detailId ? 'page' : undefined"
+                @click="navigateScreening({ key: entry.key, target: '#screening-history' })">筛查历史</button>
+            </nav>
+            <FeatureUnavailable title="筛查任务与历史服务尚未接入" state="unavailable"
+              reason="页面展示已接入；任务、模型能力和历史记录服务尚未接入，当前不能开始筛查，也不能确认历史是否为空。现有识别档案及告警不会被当作筛查记录。" @back="navigate('home')" />
+            <template v-if="page === 'screening'">
+              <h1>{{ { images: '静态图片筛查', video: '视频抽帧筛查', camera: '网络摄像来源筛查' }[entry.mode] }}</h1>
+              <ScreeningProgress :context="entry.context" :view="entry.progress" />
+              <ScreeningResults :context="entry.context" :view="entry.results" />
+            </template>
+            <TaskDetail v-else-if="entry.detailId" :context="entry.context" :query="entry.detailQuery" :view="entry.detail" />
+            <ScreeningHistory v-else :context="entry.context" :query="entry.historyQuery" :view="entry.history" />
+          </template>
+        </section>
         <Dashboard :key="'dashboard:' + identityVersion" :live-fresh="realtimeFresh" v-else-if="page === 'dashboard'" :camera="camera" :counts="can('alerts.read') && countsReady ? counts : null"
           :can-publish="can('camera.publish')" :can-enroll="can('subjects.read') && can('subjects.write')"
           :control="control" @open-alerts="navigate('alerts')" />
@@ -497,4 +534,6 @@ onBeforeUnmount(() => {
 <style scoped>
 .navigation-confirm { display: grid; gap: 14px; padding: 22px; margin-bottom: 18px; }
 .navigation-confirm > div { display: flex; flex-wrap: wrap; gap: 12px; }
+.screening-pages { display: grid; gap: 18px; }
+.screening-tabs { display: flex; gap: 10px; flex-wrap: wrap; }
 </style>

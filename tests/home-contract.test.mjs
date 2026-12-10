@@ -140,8 +140,7 @@ test('missing authentication, revalidation and revoked permissions reject privil
 
 test('administrator and ready models cannot unlock any unimplemented domain', () => {
   const value = context(allPermissions, { user: actor(allPermissions, '管理员'), models: { face: 'ready', object: 'ready' } })
-  for (const hash of ['#screening?mode=images', '#screening?mode=video', '#screening?mode=camera',
-    '#flow', '#screening-history', '#office', '#big-screen']) {
+  for (const hash of ['#flow', '#office', '#big-screen']) {
     const decision = routes.resolveHomeRoute(hash, value)
     assert.ok(['unsupported', 'blocked'].includes(decision.state), hash)
     assert.ok(decision.reason.length > 0)
@@ -174,11 +173,11 @@ test('Home emits navigation only on explicit allowed clicks; unavailable domains
     assert.deepEqual(navigation, []); assert.deepEqual(explanations, [])
     click(button(card(page.tree, 'dashboard'), '进入'))
     assert.deepEqual(navigation, ['#dashboard'])
-    const planned = card(page.tree, 'screening-images')
+    const planned = card(page.tree, 'office')
     assert.equal(button(planned, '进入').props.disabled, true)
     click(button(planned, '进入')); assert.deepEqual(navigation, ['#dashboard'])
     click(button(planned, '查看说明'))
-    assert.equal(explanations[0].state, 'unsupported'); assert.equal(explanations[0].hash, '#screening?mode=images')
+    assert.equal(explanations[0].state, 'unsupported'); assert.equal(explanations[0].hash, '#office')
     assert.deepEqual(navigation, ['#dashboard'])
   } finally { page.unmount() }
 })
