@@ -85,6 +85,18 @@ prepare-only 是受信 main 代码约束，不是 Cloudflare 权限隔离。现�
 
 ## 人工确认提示与有限诊断
 
+## 独立 agent 审批模式
+
+按项目协调授权，默认模式仍是上面的本机人工确认。独立 agent 模式只有在显式设置 `CLASS_RELEASE_APPROVAL_MODE=independent-agent` 且运行时身份、审核会话和私有回执目录均通过检查时才启用；缺少任一条件立即拒绝。它不把环境变量、测试夹具或旧 `CONFIRM` 输入当成审批。
+
+发布者和审核者必须是不同的 Codex 聊天与进程。审核者在自己的进程内生成一次性 Ed25519 私钥，私钥只留在该进程内；发布者只读取审核者公钥、一次性会话目录和决定文件。请求绑定源 commit SHA、准备 artifact digest、候选 version、当前 deployment、发布 marker、nonce、发布者与审核者身份和有限有效期。决定绑定请求摘要、同一目标、deployment、审核会话、签名以及完整的 root/assets/status/challenge/page-error 检查结果。
+
+审核者先以 GET-only 方式重新核对 main、候选版本、当前 deployment、release binding、settings fingerprint 和必要 secret 名称，再用正常可见 Edge 的全新上下文检查首页、release header、CSP、静态资源、status JSON 及 challenge。确认后再次核对原生 deployment，并且只写入一次签名决定。发布者仍执行自己的浏览器检查、main/native/settings 复核、唯一切流、最后复核和原有 still-owned restore；独立决定不能让发布者跳过这些检查。
+
+请求、决定、取消和 consumed 文件使用现有受信私有根目录、独占创建和有限大小。过期、重放、目标或身份不匹配、审核浏览器 challenge、native 接管、取消、审核失败和签名失败均 fail closed；不会追加 Cloudflare 写请求，也不会自动重试。审核者无法使用发布者的 publisher 函数，发布者无法用自己的浏览器结果伪造审核签名。same-user 本机文件仍是协作信任边界，不宣称能够抵抗管理员或同一用户的操作系统级篡改。
+
+该模式不新增依赖、入口端口、DNS、BFM/WAF、ACL、代理或 Cloudflare 设置，不把 token 或私有回执内容传给 Edge，不读取或保存人工输入。真实 agent 审核必须由独立聊天/进程实际运行并留下脱敏身份、目标和检查证据；纯 mock 和 pass fixture 只能证明协议测试，不能证明生产已批准。
+
 按用户明确要求，人工确认简化为只输入基本字符串 `CONFIRM`，再按一次 Enter。完整 40 位目标 SHA 在终端单独醒目显示，仅供核对，不需要输入或粘贴。当前 main/controller、candidate source/native version 和本次 active deployment 的内部绑定仍在真实提示前后严格核验；关键词简化不允许确认另一个目标。
 
 只在本次仍有效的 `Confirmation keyword` 提示处输入一次 `CONFIRM`；大小写必须完全一致，不加 SHA、空格、代码围栏或其它字符，不先提交空行。旧 `CONFIRM <SHA>` 整行在新契约中拒绝。回到 `PS>` 说明控制器已结束，不能补交已结束的确认。旧 approval、carrier 和历史回执原样保留；未来新窗口的载体提示也必须使用新的关键词说明，不能复用旧载体或旧窗口。

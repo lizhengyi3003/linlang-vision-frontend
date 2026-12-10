@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {resolve,dirname,join,sep} from 'node:path';
 import {constants} from 'node:fs';
 import {PassThrough,Writable} from 'node:stream';
+import * as cryptoAgent from 'node:crypto';
 import * as promotion from './promote.mjs';
 import {promoteLocal,promotionResultFor,createLocalJournal,verifyWindowsAcl,readWindowsAcl,
   verifyPrivateReceiptPath,confirmVisibleRelease,RECEIPT_LIMITS} from './promote.mjs';
@@ -676,4 +677,213 @@ test('summary incident: both ACL verification and first-write failure can leave 
 test('keyword confirmation: only primitive expected length seven survives diagnostic projection',()=>{
   assert.equal(promotion.safeConfirmationDiagnostic({stage:'answer-returned',expected_length:7}).expected_length,7);
   for(const expected_length of [48,new Number(7),'7',{},undefined])assert.equal(promotion.safeConfirmationDiagnostic({stage:'answer-returned',expected_length}).expected_length,undefined);
+});
+
+
+// Independent operator protocol tests use only generated dummy keys, in-memory
+// files and synthetic browser/native responses. No real chat/browser/network.
+const publisherId='11111111-1111-4111-8111-111111111111',reviewerId='22222222-2222-4222-8222-222222222222';
+const sessionId='44444444-4444-4444-8444-444444444444',previousId='55555555-5555-4555-8555-555555555555';
+const artifactDigest='sha256:'+'c'.repeat(64),settingsDigest='d'.repeat(64);
+function selectedAgent(){
+  return {candidate:{release:sha,version_id:version,previous:{deployment_id:previousId},
+    native_guard:{settings_sha256:settingsDigest},source_dist:{artifact_digest:'sha256:'+'b'.repeat(64)}},
+  provenance:{artifact_digest:artifactDigest}};
+}
+function agentEnvironment(role='publisher'){
+  return {CLASS_RELEASE_APPROVAL_MODE:'independent-agent',CODEX_THREAD_ID:role==='publisher'?publisherId:reviewerId,
+    CLASS_RELEASE_PUBLISHER_ID:publisherId,CLASS_RELEASE_REVIEWER_ID:reviewerId,CLASS_RELEASE_REVIEW_SESSION:sessionId};
+}
+function protocolFixture(){
+  const {generateKeyPairSync,sign,createHash}=cryptoAgent;
+  const keys=generateKeyPairSync('ed25519'),clock=1700000000000;
+  const target=promotion.agentTarget(selectedAgent()),ready={schema:1,session_id:sessionId,publisher_id:publisherId,reviewer_id:reviewerId,
+    reviewer_pid:2002,target,created_at:clock,expires_at:clock+900000,public_key:keys.publicKey.export({type:'spki',format:'der'}).toString('base64')};
+  const request={schema:1,session_id:sessionId,nonce:'77777777-7777-4777-8777-777777777777',publisher_id:publisherId,
+    reviewer_id:reviewerId,publisher_pid:1001,target,deployment_id:deployment,marker:'class-release:'+sha+':88888888-8888-4888-8888-888888888888',
+    created_at:clock+10,expires_at:clock+900000};
+  const signed=(q=request,change={})=>{
+    const d={schema:1,session_id:sessionId,request_sha256:createHash('sha256').update(JSON.stringify(q)).digest('hex'),
+      reviewer_id:reviewerId,decision:'approved',target:q.target,deployment_id:q.deployment_id,
+      checks:{root_200:true,release_header:true,status_json:true,assets:true,no_challenge:true,no_page_error:true},
+      observed_at:clock+20,expires_at:Math.min(q.expires_at,clock+100000),...change};
+    return {decision:d,signature:sign(null,Buffer.from(JSON.stringify(d)),keys.privateKey).toString('base64')};
+  };
+  const nodes=new Map([['ready.json',ready]]),writes=[];
+  const files={async read(name){return nodes.get(name)||null;},async write(name,value){
+    if(nodes.has(name)){const e=Error('EXISTS');e.code='EEXIST';throw e;}nodes.set(name,value);writes.push(name);
+  }};
+  const env={...agentEnvironment(),CLASS_RELEASE_REVIEW_PUBLIC_KEY:ready.public_key};
+  return {clock,ready,request,signed,keys,env,files,nodes,writes};
+}
+test('agent approval: a real Ed25519 signature binds every immutable target and exactly one request',()=>{
+  const f=protocolFixture(),envelope=f.signed();
+  const result=promotion.verifyAgentDecision({envelope,ready:f.ready,request:f.request,now:f.clock+30});
+  assert.equal(result.signature_verified,true);assert.equal(result.independent_browser_verified,true);
+  assert.equal(result.source_sha,sha);assert.equal(result.artifact_digest,artifactDigest);
+  for(const field of ['source_sha','artifact_digest','version_id','previous_deployment_id','settings_sha256']){
+    const request=structuredClone(f.request);
+    request.target[field]=field==='source_sha'?'b'.repeat(40):field==='artifact_digest'?'sha256:'+'e'.repeat(64):
+      field==='settings_sha256'?'f'.repeat(64):'99999999-9999-4999-8999-999999999999';
+    assert.throws(()=>promotion.verifyAgentDecision({envelope,ready:f.ready,request,now:f.clock+30}));
+  }
+  for(const field of ['nonce','deployment_id','reviewer_id','session_id','publisher_id']){
+    const request={...f.request,[field]:'99999999-9999-4999-8999-999999999999'};
+    assert.throws(()=>promotion.verifyAgentDecision({envelope,ready:f.ready,request,now:f.clock+30}));
+  }
+});
+test('agent approval: expired, future, rejected, missing checks and foreign signatures fail closed',()=>{
+  const f=protocolFixture();
+  assert.throws(()=>promotion.verifyAgentDecision({envelope:f.signed(),ready:f.ready,request:f.request,now:f.clock+100001}));
+  assert.throws(()=>promotion.verifyAgentDecision({envelope:f.signed(),ready:f.ready,request:f.request,now:f.clock+19}));
+  for(const change of [{decision:'rejected'},{checks:{root_200:true,release_header:true,status_json:true,assets:true,no_challenge:false,no_page_error:true}},
+    {deployment_id:previousId},{reviewer_id:publisherId}]){
+    assert.throws(()=>promotion.verifyAgentDecision({envelope:f.signed(f.request,change),ready:f.ready,request:f.request,now:f.clock+30}));
+  }
+  const bad=f.signed();bad.signature=Buffer.alloc(64).toString('base64');
+  assert.throws(()=>promotion.verifyAgentDecision({envelope:bad,ready:f.ready,request:f.request,now:f.clock+30}),/BAD_SIGNATURE/);
+});
+test('agent approval: primitive projection rejects getters, Proxy, boxed strings and conversion hooks without execution',()=>{
+  const f=protocolFixture();let calls=0;
+  const hostile=new String(sha);hostile.toJSON=()=>{calls++;return 'synthetic-secret';};
+  hostile[Symbol.toPrimitive]=()=>{calls++;throw Error('synthetic-secret');};
+  for(const target of [{...f.request.target,source_sha:hostile},
+    Object.defineProperty({...f.request.target},'source_sha',{get(){calls++;throw Error('synthetic-secret');}}),
+    new Proxy(f.request.target,{getOwnPropertyDescriptor(){calls++;throw Error('synthetic-secret');}})]){
+    assert.throws(()=>promotion.verifyAgentDecision({envelope:f.signed(),ready:f.ready,request:{...f.request,target},now:f.clock+30}));
+  }
+  assert.equal(calls,0);
+  const evidence=promotion.safeAgentEvidence({source_sha:hostile,token:'synthetic-secret',signature_verified:true});
+  assert.doesNotMatch(JSON.stringify(evidence),/synthetic-secret/);
+});
+test('agent approval: channel readiness requires a separately pinned reviewer key and no existing request or consumed event',async()=>{
+  for(const kind of ['missing','wrong-key','same-actor','same-process','consumed','request']){
+    const f=protocolFixture();
+    if(kind==='missing')f.nodes.delete('ready.json');
+    if(kind==='wrong-key')f.env.CLASS_RELEASE_REVIEW_PUBLIC_KEY=Buffer.alloc(44).toString('base64');
+    if(kind==='same-actor')f.env.CLASS_RELEASE_REVIEWER_ID=publisherId;
+    if(kind==='same-process')f.ready.reviewer_pid=1001;
+    if(kind==='consumed')f.nodes.set('consumed.json',{schema:1});
+    if(kind==='request')f.nodes.set('request.json',f.request);
+    await assert.rejects(promotion.createAgentApprovalChannel({env:f.env,selected:selectedAgent(),files:f.files,now:()=>f.clock+30,pid:1001}));
+    assert.equal(f.writes.length,0);
+  }
+});
+test('agent approval: one signed decision is consumed once; late cancellation and missing decisions reject',async()=>{
+  for(const kind of ['success','cancel','missing','foreign']){
+    const f=protocolFixture();let clock=f.clock+10;const original=f.files.read;
+    f.files.read=async name=>{
+      if(name==='decision.json'&&f.nodes.has('request.json')&&kind!=='missing'){
+        const q=f.nodes.get('request.json');f.nodes.set(name,f.signed(q,kind==='foreign'?{deployment_id:previousId}:{}));
+        if(kind==='cancel')f.nodes.set('cancel.json',{cancelled:true});
+      }return original(name);
+    };
+    const channel=await promotion.createAgentApprovalChannel({env:f.env,selected:selectedAgent(),files:f.files,now:()=>clock,pid:1001,
+      sleep:async ms=>{clock+=ms;}});
+    const task=channel.approve({active:{release:sha,version_id:version,deployment_id:deployment,marker:f.request.marker},timeoutMs:1000});
+    if(kind==='success'){
+      // Decision time must be genuinely at/after the returned request.
+      clock=f.clock+30;const result=await task;assert.equal(result.consumed,true);assert.equal(f.nodes.has('consumed.json'),true);
+    }else await assert.rejects(task);
+    await assert.rejects(channel.approve({active:{},timeoutMs:1000}),/ALREADY_USED/);
+    assert.equal(f.writes.filter(x=>x==='request.json').length,1);
+    if(kind!=='success')assert.equal(f.nodes.has('cancel.json'),true);
+  }
+});
+test('agent approval: abandoning a publisher before promotion cancels readiness and cannot be reused',async()=>{
+  const f=protocolFixture(),channel=await promotion.createAgentApprovalChannel({env:f.env,selected:selectedAgent(),files:f.files,now:()=>f.clock+30,pid:1001});
+  await channel.close();assert.equal(f.nodes.has('cancel.json'),true);
+  await assert.rejects(promotion.createAgentApprovalChannel({env:f.env,selected:selectedAgent(),files:f.files,now:()=>f.clock+30,pid:1001}));
+});
+
+function agentBrowser(options={}){
+  const status={site:'online',home:'unreachable',api:'unavailable',models:{face:'unknown',object:'unknown'},
+    camera:'offline',checked_at:null,age_ms:null,stale:true};
+  const handlers={},state={launches:0,navigations:0,pageErrorPhases:[]};
+  const latePageError=phase=>{state.pageErrorPhases.push(phase);handlers.pageerror?.(new Error('synthetic-late-page-error'));};
+  const responseWithLatePageError=phase=>handlers.response?.({
+    request:()=>({resourceType:()=> 'fetch',redirectedFrom:()=>null}),
+    url:()=> 'https://vision.feichuan.ltd/_service/status',
+    async headerValue(key){if(key==='cf-mitigated'){await new Promise(resolve=>setImmediate(resolve));latePageError(phase);}return null;},
+  });
+  const page={
+    on:(name,handler)=>{handlers[name]=handler;},
+    async goto(url){state.navigations++;
+      if(options.challenge)handlers.response?.({request:()=>({resourceType:()=> 'image',redirectedFrom:()=>null}),
+        url:()=> 'https://vision.feichuan.ltd/favicon.ico',headerValue:async key=>key==='cf-mitigated'?'challenge':null});
+      for(const [kind,media]of [['script','application/javascript'],['stylesheet','text/css']])
+        handlers.response?.({request:()=>({resourceType:()=>kind,redirectedFrom:()=>null}),
+          url:()=> 'https://vision.feichuan.ltd/assets/'+kind,status:()=>200,headerValue:async k=>k==='content-type'?media:null});
+      return {status:()=>200,url:()=>url,request:()=>({redirectedFrom:()=>null}),headerValue:async k=>
+        ({'content-type':'text/html','content-security-policy':"default-src 'self'",'x-class-release':sha}[k]||null)};
+    },
+    async waitForFunction(){},
+    async evaluate(){
+      if(options.latePageError==='status-probe')latePageError('status-probe');
+      if(options.latePageError==='status-response-drain')responseWithLatePageError('status-response-drain');
+      return {status:200,media:'application/json',data:status};
+    },
+  };
+  const chromium={async launch(config){state.launches++;assert.equal(config.channel,'msedge');assert.equal(config.headless,false);
+    assert.equal(config.env.GH_TOKEN,undefined);assert.equal(config.env.CLOUDFLARE_API_TOKEN,undefined);
+    assert.equal(config.env.CLASS_RELEASE_REVIEW_PUBLIC_KEY,undefined);
+    return {async newContext(){return {async route(){},async newPage(){return page;},async close(){
+      if(options.latePageError==='final-response-drain')responseWithLatePageError('final-response-drain');
+    }};},async close(){}};}};
+  return {chromium,state};
+}
+test('agent reviewer: distinct native chat, real verifier path and two native checks produce one signed decision',async()=>{
+  const f=protocolFixture();f.nodes.clear();const browser=agentBrowser();let native=0,clock=f.clock+10;
+  const result=await promotion.reviewIndependentRelease({env:agentEnvironment('reviewer'),pid:2002,
+    files:f.files,now:()=>clock,load:async()=>selectedAgent(),checkCheckout:()=>{},loadChromium:async()=>browser.chromium,
+    nativeCheck:async()=>{native++;},sleep:async()=>{
+      const ready=f.nodes.get('ready.json');if(!f.nodes.has('request.json'))f.nodes.set('request.json',{...f.request,
+        target:ready.target,created_at:clock,expires_at:ready.expires_at});clock++;
+    }});
+  assert.equal(result.status,'independent-review-approved');assert.equal(native,2);assert.equal(browser.state.launches,1);
+  const ready=f.nodes.get('ready.json'),request=f.nodes.get('request.json'),envelope=f.nodes.get('decision.json');
+  assert.equal(promotion.verifyAgentDecision({envelope,ready,request,now:clock}).signature_verified,true);
+  assert.equal(f.writes.filter(x=>x==='decision.json').length,1);assert.equal(result.deployment_posts,0);
+});
+test('agent reviewer: challenge or native takeover never signs approved, no human question is used',async()=>{
+  for(const kind of ['challenge','takeover','cancel']){
+    const f=protocolFixture();f.nodes.clear();const browser=agentBrowser({challenge:kind==='challenge'});let native=0,clock=f.clock+10;
+    const task=promotion.reviewIndependentRelease({env:agentEnvironment('reviewer'),pid:2002,
+      files:f.files,now:()=>clock,load:async()=>selectedAgent(),checkCheckout:()=>{},loadChromium:async()=>browser.chromium,
+      nativeCheck:async()=>{native++;if(kind==='takeover'&&native===2)throw Error('foreign');if(kind==='cancel')f.nodes.set('cancel.json',{cancelled:true});},
+      sleep:async()=>{const ready=f.nodes.get('ready.json');f.nodes.set('request.json',{...f.request,created_at:clock,expires_at:ready.expires_at});clock++;}});
+    await assert.rejects(task);assert.equal(f.nodes.get('decision.json').decision.decision,'rejected');
+    assert.equal(f.writes.filter(x=>x==='decision.json').length,1);
+  }
+});
+test('agent reviewer: late status and final response-drain pageerrors never produce an approved decision',async t=>{
+  for(const phase of ['status-probe','status-response-drain','final-response-drain'])await t.test(phase,async()=>{
+    const f=protocolFixture();f.nodes.clear();const browser=agentBrowser({latePageError:phase});let native=0,clock=f.clock+10;
+    const task=promotion.reviewIndependentRelease({env:agentEnvironment('reviewer'),pid:2002,
+      files:f.files,now:()=>clock,load:async()=>selectedAgent(),checkCheckout:()=>{},loadChromium:async()=>browser.chromium,
+      nativeCheck:async()=>{native++;},sleep:async()=>{
+        const ready=f.nodes.get('ready.json');f.nodes.set('request.json',{...f.request,created_at:clock,expires_at:ready.expires_at});clock++;
+      }});
+    await assert.rejects(task,error=>error.code==='BROWSER_PAGE_SCRIPT_ERROR');
+    assert.deepEqual(browser.state.pageErrorPhases,[phase]);assert.equal(browser.state.launches,1);
+    assert.equal(browser.state.navigations,1);assert.equal(native,1);
+    const envelope=f.nodes.get('decision.json');
+    assert.equal(envelope.decision.decision,'rejected');assert.equal(envelope.decision.checks.no_page_error,false);
+    assert.equal(f.writes.filter(name=>name==='decision.json').length,1);
+    assert.equal([...f.nodes.values()].some(value=>value?.decision?.decision==='approved'),false);
+    const ready=f.nodes.get('ready.json'),request=f.nodes.get('request.json');
+    assert.throws(()=>promotion.verifyAgentDecision({envelope,ready,request,now:clock}));
+  });
+});
+test('agent mode: missing capability refuses before publisher, while human TTY and unrecognized mode stay fail-closed',async()=>{
+  let published=0,loaded=0;const env=agentEnvironment(),journal=memoryJournal();
+  await assert.rejects(promoteLocal(localArgs(journal,{env,input:{isTTY:false},output:{isTTY:false,write(){}},
+    load:async()=>{loaded++;return selectedAgent();},agentChannelFactory:async()=>{throw Error('missing-capability');},
+    publisher:async()=>{published++;}})),/missing-capability/);
+  assert.deepEqual([loaded,published],[1,0]);
+  for(const value of ['auto','true',new String('independent-agent')]){
+    await assert.rejects(promoteLocal(localArgs(memoryJournal(),{env:{CLASS_RELEASE_APPROVAL_MODE:value}})),/MODE_INVALID/);
+  }
+  const f=protocolFixture();
+  await assert.rejects(promotion.reviewIndependentRelease({env:f.env,load:async()=>{loaded++;}}),/ACTOR_MISMATCH/);
 });
