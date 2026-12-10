@@ -292,16 +292,20 @@ export function createBrowserReleaseVerifier({chromium,confirm,environment=proce
         at('post-confirm-recheck');
         health=await inspect();
       }
-      const result={verified:true,release:sha,...health,verification_method:'visible-edge-browser',
-        operator_confirmed:purpose==='promotion',confirmed_at:new Date(now()).toISOString()};
-      if(purpose==='independent-review')result.review_checks={root_200:true,release_header:true,
-        status_json:true,assets:true,no_challenge:true,no_page_error:true};
       await drainResponses();
       at('close');
       await context.close();context=null;
       await drainResponses();
       at('complete');
       if(now()>=deadline||now()>=overallDeadline)fail('BROWSER_CHECK_TIMEOUT');
+      if(purpose==='independent-review'){
+        observed={...observed,page_error_count:pageErrors};
+        if(pageErrors!==0)fail('BROWSER_PAGE_SCRIPT_ERROR');
+      }
+      const result={verified:true,release:sha,...health,verification_method:'visible-edge-browser',
+        operator_confirmed:purpose==='promotion',confirmed_at:new Date(now()).toISOString()};
+      if(purpose==='independent-review')result.review_checks={root_200:true,release_header:true,
+        status_json:true,assets:true,no_challenge:true,no_page_error:pageErrors===0};
       emit('success');
       result.diagnostic_delivery_failed=diagnosticDeliveryFailed;
       return result;

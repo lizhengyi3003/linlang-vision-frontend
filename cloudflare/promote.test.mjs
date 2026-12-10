@@ -799,7 +799,14 @@ test('agent approval: abandoning a publisher before promotion cancels readiness 
 function agentBrowser(options={}){
   const status={site:'online',home:'unreachable',api:'unavailable',models:{face:'unknown',object:'unknown'},
     camera:'offline',checked_at:null,age_ms:null,stale:true};
-  const handlers={},state={launches:0,navigations:0};const page={
+  const handlers={},state={launches:0,navigations:0,pageErrorPhases:[]};
+  const latePageError=phase=>{state.pageErrorPhases.push(phase);handlers.pageerror?.(new Error('synthetic-late-page-error'));};
+  const responseWithLatePageError=phase=>handlers.response?.({
+    request:()=>({resourceType:()=> 'fetch',redirectedFrom:()=>null}),
+    url:()=> 'https://vision.feichuan.ltd/_service/status',
+    async headerValue(key){if(key==='cf-mitigated'){await new Promise(resolve=>setImmediate(resolve));latePageError(phase);}return null;},
+  });
+  const page={
     on:(name,handler)=>{handlers[name]=handler;},
     async goto(url){state.navigations++;
       if(options.challenge)handlers.response?.({request:()=>({resourceType:()=> 'image',redirectedFrom:()=>null}),
@@ -811,12 +818,18 @@ function agentBrowser(options={}){
         ({'content-type':'text/html','content-security-policy':"default-src 'self'",'x-class-release':sha}[k]||null)};
     },
     async waitForFunction(){},
-    async evaluate(){return {status:200,media:'application/json',data:status};},
+    async evaluate(){
+      if(options.latePageError==='status-probe')latePageError('status-probe');
+      if(options.latePageError==='status-response-drain')responseWithLatePageError('status-response-drain');
+      return {status:200,media:'application/json',data:status};
+    },
   };
   const chromium={async launch(config){state.launches++;assert.equal(config.channel,'msedge');assert.equal(config.headless,false);
     assert.equal(config.env.GH_TOKEN,undefined);assert.equal(config.env.CLOUDFLARE_API_TOKEN,undefined);
     assert.equal(config.env.CLASS_RELEASE_REVIEW_PUBLIC_KEY,undefined);
-    return {async newContext(){return {async route(){},async newPage(){return page;},async close(){}};},async close(){}};}};
+    return {async newContext(){return {async route(){},async newPage(){return page;},async close(){
+      if(options.latePageError==='final-response-drain')responseWithLatePageError('final-response-drain');
+    }};},async close(){}};}};
   return {chromium,state};
 }
 test('agent reviewer: distinct native chat, real verifier path and two native checks produce one signed decision',async()=>{
@@ -842,6 +855,25 @@ test('agent reviewer: challenge or native takeover never signs approved, no huma
     await assert.rejects(task);assert.equal(f.nodes.get('decision.json').decision.decision,'rejected');
     assert.equal(f.writes.filter(x=>x==='decision.json').length,1);
   }
+});
+test('agent reviewer: late status and final response-drain pageerrors never produce an approved decision',async t=>{
+  for(const phase of ['status-probe','status-response-drain','final-response-drain'])await t.test(phase,async()=>{
+    const f=protocolFixture();f.nodes.clear();const browser=agentBrowser({latePageError:phase});let native=0,clock=f.clock+10;
+    const task=promotion.reviewIndependentRelease({env:agentEnvironment('reviewer'),pid:2002,
+      files:f.files,now:()=>clock,load:async()=>selectedAgent(),checkCheckout:()=>{},loadChromium:async()=>browser.chromium,
+      nativeCheck:async()=>{native++;},sleep:async()=>{
+        const ready=f.nodes.get('ready.json');f.nodes.set('request.json',{...f.request,created_at:clock,expires_at:ready.expires_at});clock++;
+      }});
+    await assert.rejects(task,error=>error.code==='BROWSER_PAGE_SCRIPT_ERROR');
+    assert.deepEqual(browser.state.pageErrorPhases,[phase]);assert.equal(browser.state.launches,1);
+    assert.equal(browser.state.navigations,1);assert.equal(native,1);
+    const envelope=f.nodes.get('decision.json');
+    assert.equal(envelope.decision.decision,'rejected');assert.equal(envelope.decision.checks.no_page_error,false);
+    assert.equal(f.writes.filter(name=>name==='decision.json').length,1);
+    assert.equal([...f.nodes.values()].some(value=>value?.decision?.decision==='approved'),false);
+    const ready=f.nodes.get('ready.json'),request=f.nodes.get('request.json');
+    assert.throws(()=>promotion.verifyAgentDecision({envelope,ready,request,now:clock}));
+  });
 });
 test('agent mode: missing capability refuses before publisher, while human TTY and unrecognized mode stay fail-closed',async()=>{
   let published=0,loaded=0;const env=agentEnvironment(),journal=memoryJournal();
