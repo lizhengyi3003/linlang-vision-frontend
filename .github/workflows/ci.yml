@@ -47,6 +47,8 @@ jobs:
         run: node --test tests/screening-contract.test.mjs
       - name: Test screening history and detail contract
         run: node --test tests/screening-history-contract.test.mjs
+      - name: Test screening routes and App wiring
+        run: node --test tests/screening-app-integration.test.mjs
       - name: Test gateway and native release safety
         run: node --test cloudflare/*.test.mjs
       - name: Typecheck and build
