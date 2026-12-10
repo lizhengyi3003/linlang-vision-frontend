@@ -6,7 +6,14 @@ export const OPERATOR_CONFIRMATION_TIMEOUT_MS=15*60*1000;
 const browserCodes=new Set(['UNCLASSIFIED','BROWSER_CHALLENGE_REJECTED','BROWSER_ROOT_NOT_VERIFIED',
   'BROWSER_STATUS_NOT_VERIFIED','BROWSER_TARGET_REJECTED','BROWSER_CHECK_TIMEOUT',
   'BROWSER_RESPONSE_TIMEOUT','BROWSER_RESPONSE_NOT_VERIFIED','BROWSER_PAGE_SCRIPT_ERROR',
-  'BROWSER_ASSETS_NOT_VERIFIED','BROWSER_CHECK_FAILED','BROWSER_OPERATOR_REJECTED']);
+  'BROWSER_ASSETS_NOT_VERIFIED','BROWSER_CHECK_FAILED','BROWSER_OPERATOR_REJECTED',
+  'AGENT_APPROVAL_INVALID','AGENT_APPROVAL_MODE_INVALID','AGENT_APPROVAL_CONFIGURATION_INVALID',
+  'AGENT_APPROVAL_CAPABILITY_MISSING','AGENT_APPROVAL_PIN_MISMATCH','AGENT_APPROVAL_ALREADY_USED',
+  'AGENT_APPROVAL_CANCELLED','AGENT_APPROVAL_TIMEOUT','AGENT_APPROVAL_EXPIRED_OR_FOREIGN',
+  'AGENT_APPROVAL_TARGET_MISMATCH','AGENT_APPROVAL_BAD_SIGNATURE','AGENT_APPROVAL_REJECTED',
+  'AGENT_NATIVE_CONFIGURATION_INVALID','AGENT_NATIVE_REQUEST_FAILED','AGENT_NATIVE_MAIN_MOVED',
+  'AGENT_NATIVE_TARGET_CHANGED','AGENT_NATIVE_SECRET_NAMES_MISSING','AGENT_REVIEW_MUST_NOT_PROMPT',
+  'AGENT_REVIEW_BROWSER_FAILED']);
 const errorTypes=new Set(['Error','TypeError','RangeError','SyntaxError','ReferenceError','URIError',
   'EvalError','TimeoutError','AbortError','DOMException','PublishFailure','LocalReceiptError','UnknownError']);
 const networkCodes=new Set(['ERR_CONNECTION_CLOSED','ERR_CONNECTION_RESET','ERR_CONNECTION_REFUSED',
@@ -60,7 +67,7 @@ export function safeBrowserDiagnostic(value){
   for(const [key,allowed] of [['kind',kinds],['stage',stages],['operator_state',operatorStates]]){
     const item=own(value,key);if(allowed.has(item))clean[key]=item;}
   const purpose=own(value,'purpose'),release=own(value,'release'),code=own(value,'code');
-  if(['preflight','promotion','rollback'].includes(purpose))clean.purpose=purpose;
+  if(['preflight','promotion','rollback','independent-review'].includes(purpose))clean.purpose=purpose;
   if(textMatches(SHA,release))clean.release=release;
   if(browserCodes.has(code))clean.code=code;
   for(const key of ['generation','retry_count','elapsed_ms']){const item=own(value,key);if(count(item))clean[key]=item;}
@@ -114,7 +121,7 @@ export function createBrowserReleaseVerifier({chromium,confirm,environment=proce
     || !Number.isFinite(timeoutMs) || timeoutMs<=0 || !Number.isFinite(timeoutMs*2+OPERATOR_CONFIRMATION_TIMEOUT_MS)
     || !Number.isFinite(intervalMs) || intervalMs<=0) throw new TypeError('Invalid browser verifier');
   return async function verify({origin,sha,purpose='promotion'}) {
-    if(origin!==ORIGIN || !textMatches(SHA,sha) || !['promotion','rollback','preflight'].includes(purpose)) fail('BROWSER_TARGET_REJECTED');
+    if(origin!==ORIGIN || !textMatches(SHA,sha) || !['promotion','rollback','preflight','independent-review'].includes(purpose)) fail('BROWSER_TARGET_REJECTED');
     let browser,context,page,challengeSeen=false,pageErrors=0;
     let assetChecks=[],generation=0,headerFailure=false;
     const responseChecks=new Set();
@@ -287,6 +294,8 @@ export function createBrowserReleaseVerifier({chromium,confirm,environment=proce
       }
       const result={verified:true,release:sha,...health,verification_method:'visible-edge-browser',
         operator_confirmed:purpose==='promotion',confirmed_at:new Date(now()).toISOString()};
+      if(purpose==='independent-review')result.review_checks={root_200:true,release_header:true,
+        status_json:true,assets:true,no_challenge:true,no_page_error:true};
       await drainResponses();
       at('close');
       await context.close();context=null;
