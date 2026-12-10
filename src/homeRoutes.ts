@@ -13,9 +13,7 @@ const permissions: Partial<Record<HomeRouteId, readonly string[]>> = {
   assistant: ['agent.use'], administration: ['accounts.manage', 'roles.manage'], audit: ['audit.read'],
 }
 const planned: Partial<Record<HomeRouteId, Readonly<{ state: 'unsupported' | 'blocked'; reason: string }>>> = {
-  screening: { state: 'unsupported', reason: '三模式筛查任务尚未接入；现有档案登记与浏览器采集不替代该业务。' },
   flow: { state: 'blocked', reason: '匿名人流尚未接入；轨迹重入、丢轨及 10/30/60 分钟去重口径待确认。' },
-  'screening-history': { state: 'unsupported', reason: '四来源筛查历史尚未接入；现有候选告警复核不是任务历史。' },
   office: { state: 'unsupported', reason: '办通群聊与频道在线尚未接入；私有智能体对话不是群聊。' },
   'big-screen': { state: 'blocked', reason: '统一任务、消息、人流与在线摘要尚未接入，暂不提供大屏统计。' },
 }
@@ -34,6 +32,14 @@ export function parseHomeHash(hash: string): HomeRouteParse {
     return fail('unknown-route', '未找到该页面，请返回业务首页')
   }
   const query = separator < 0 ? null : raw.slice(separator + 1)
+  if (id === 'screening-history' && query !== null) {
+    if (!query || /%(?![a-f\d]{2})/i.test(query)) return fail('invalid-query', '任务详情参数无效')
+    const parameters = new URLSearchParams(query)
+    const task = parameters.get('task')
+    if (parameters.size !== 1 || parameters.getAll('task').length !== 1
+      || !task || !/^[a-z\d][a-z\d_-]{0,127}$/i.test(task)) return fail('invalid-query', '请提供有效的任务标识，不接受其他或重复参数')
+    return { ok: true, route: { id: 'screening-history' }, hash: '#screening-history?task=' + encodeURIComponent(task) }
+  }
   if (id !== 'screening') {
     if (query !== null) return fail('invalid-query', '该页面不接受查询参数')
     return { ok: true, route: { id: id as Exclude<HomeRouteId, 'screening'> }, hash: '#' + id }
@@ -62,6 +68,11 @@ function hasAny(context: HomeAccessContext, keys: readonly string[]): boolean {
 }
 function access(route: HomeRoute, context: HomeAccessContext): { state: HomeEntryState; reason: string } {
   if (!verified(context)) return { state: 'unverified', reason: '登录或会话权限尚未确认，请先完成核验。' }
+  // The display shell is reachable; it grants no screening.read/run permission.
+  // Its scoped components separately show forbidden/unavailable until real APIs exist.
+  if (route.id === 'screening' || route.id === 'screening-history') {
+    return { state: 'available', reason: '页面已接入；任务与历史服务尚未接入，不能开始筛查或读取真实历史。' }
+  }
   const feature = planned[route.id]
   if (feature) return feature
   const required = permissions[route.id]
@@ -79,11 +90,11 @@ export function resolveHomeRoute(hash: string, context: HomeAccessContext): Home
 const definitions: readonly Readonly<{
   id: string; hash: string; label: string; description: string; group: HomeEntry['group']
 }>[] = [
-  { id: 'screening-images', hash: '#screening?mode=images', label: '静态图片比对', description: '三模式筛查：批量图片任务。', group: 'business' },
-  { id: 'screening-video', hash: '#screening?mode=video', label: '视频文件比对', description: '三模式筛查：视频解码与抽帧任务。', group: 'business' },
-  { id: 'screening-camera', hash: '#screening?mode=camera', label: '摄像头实时比对', description: '三模式筛查：用户明确开始的来源任务。', group: 'business' },
+  { id: 'screening-images', hash: '#screening?mode=images', label: '静态图片比对', description: '查看筛查进度与结果；批图任务服务尚未接入。', group: 'business' },
+  { id: 'screening-video', hash: '#screening?mode=video', label: '视频文件比对', description: '查看筛查进度与结果；视频任务服务尚未接入。', group: 'business' },
+  { id: 'screening-camera', hash: '#screening?mode=camera', label: '摄像头实时比对', description: '查看筛查进度与结果；网络来源任务服务尚未接入。', group: 'business' },
   { id: 'flow', hash: '#flow', label: '匿名人流统计', description: '与身份档案分开的轨迹及窗口人次。', group: 'business' },
-  { id: 'screening-history', hash: '#screening-history', label: '筛查历史', description: '四来源任务、命中与抓拍记录。', group: 'business' },
+  { id: 'screening-history', hash: '#screening-history', label: '筛查历史', description: '历史与详情展示；真实任务记录服务尚未接入。', group: 'business' },
   { id: 'office', hash: '#office', label: '缉私办通', description: '群聊消息与频道在线。', group: 'business' },
   { id: 'assistant', hash: '#assistant', label: '分析智能体', description: '现有账号私有辅助研判；由用户明确发送。', group: 'business' },
   { id: 'big-screen', hash: '#big-screen', label: '数智大屏', description: '统一指标与态势展示。', group: 'business' },

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {readFileSync} from 'node:fs';
+import {existsSync, readFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {createRequire} from 'node:module';
 import {pathToFileURL} from 'node:url';
@@ -136,21 +136,21 @@ function transpile(value, imports = {}) {
 async function loadApp(apiModuleSource = apiSource) {
   const apiURL = transpile(apiModuleSource), api = await import(apiURL);
   const imports = {'./api':apiURL};
-  for (const name of ['camera', 'homeRoutes', 'homeNavigation']) imports['./' + name] = transpile(source('src/' + name + '.ts'), imports);
+  for (const name of ['camera', 'homeRoutes', 'homeNavigation', 'screeningTypes', 'screeningHistoryTypes', 'screeningRouteState']) imports['./' + name] = transpile(source('src/' + name + '.ts'), imports);
   for (const name of ['Dashboard', 'Records', 'Alerts', 'Assistant', 'Administration']) {
     imports['./' + name + '.vue'] = transpile(`import {h} from 'vue'; export default {name:'${name}', inheritAttrs:false,
       props:{currentUserId:String, audit:Boolean}, setup(props){return () => h('section', {'data-page':'${name}', 'data-current-user-id':props.currentUserId, 'data-audit':props.audit}, '${name}');}};`);
   }
   async function component(name) {
     const filename = 'src/' + name + '.vue', {descriptor, errors} = parse(source(filename), {filename}); assert.equal(errors.length, 0);
-    const script = compileScript(descriptor, {id:name});
+    const script = compileScript(descriptor, {id:name, fs: {fileExists:existsSync, readFile:path => readFileSync(path, 'utf8')}});
     const compiled = compileTemplate({source:descriptor.template.content, filename, id:name, compilerOptions:{bindingMetadata:script.bindings}});
     assert.deepEqual(compiled.errors, []);
     const value = (await import(transpile(script.content, imports))).default;
     value.render = (await import(transpile(compiled.code, imports))).render;
     return value;
   }
-  for (const name of ['Home', 'FeatureUnavailable', 'SystemFooter']) {
+  for (const name of ['Home', 'FeatureUnavailable', 'SystemFooter', 'ScreeningProgress', 'ScreeningResults', 'ScreeningHistory', 'TaskDetail']) {
     const value = await component(name);
     // Export the real compiled component to the real App, preserving Vue object identity.
     const key = '__home_component_' + ++serial; globalThis[key] = value;
