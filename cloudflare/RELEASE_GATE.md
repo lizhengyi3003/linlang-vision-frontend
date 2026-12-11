@@ -171,3 +171,11 @@ ACL 探针执行器也属于信任边界：本机策略在源码中固定 `C:\Wi
 - [版本上传、strict 与 inherit 来源](https://developers.cloudflare.com/api/resources/workers/subresources/scripts/subresources/versions/methods/create/)
 - [Challenge 响应检测](https://developers.cloudflare.com/cloudflare-challenges/challenge-types/challenge-pages/detect-response/)
 - [GitHub artifacts 元数据、摘要和下载](https://docs.github.com/en/rest/actions/artifacts)
+
+## FastAPI/Jinja 生产接入
+
+本次 gateway 通过显式 `ORIGIN_APP_PROFILE=server-rendered` 将 `/`、`/login`、`/admin/*`、`/big-screen` 和 `/static/*` 交给受 Cloudflare Access 保护的 origin；API 和 WebSocket 仍经过原同源/限量/凭据过滤门。只允许 `port_session` 与新应用的 `smuggling_session` 会话 Cookie，页面重定向须保持公开同源，HTML 必须保留 origin 的 nonce CSP，不允许脚本 unsafe-inline/unsafe-eval。HTTP 和 WS 服务仅监听 HOME loopback；公网使用同源 HTTPS/WSS 443。
+
+发布者和独立审核者均须显式设置 `CLASS_RELEASE_BROWSER_PROFILE=server-rendered`。该模式检查带精确 release/profile 标记的 Jinja 登录表单、真实同源 CSS/JS 内容、匿名管理页保护和有界公共 status；保留全部 challenge、pageerror、末次原生身份、一次性独立签名及 owned restore 门。preflight/rollback 根据旧目标返回的 profile marker 使用原 Vue 检查，默认不设置变量仍为原 Vue 模式。profile 变量不传给 Edge，也不代表审批成功。
+
+新应用使用独立数据/venv/unit/私有初始化凭据。缺失周sir专训 YOLO11n/YOLO11l 时必须显示不可用；现有通用权重不能作为专训模型替代。source/CI/prepare 通过仍须真实服务、认证、静态与同源 WS 验证。
