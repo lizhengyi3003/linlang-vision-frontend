@@ -1,5 +1,13 @@
 # 临澜港 · 视觉分析台前端
 
+## 新版服务端界面镜像
+
+`server-ui/` 保存训练提交 `e7fc07cc7795b5464ea2d43d340ee2a50d637899` 的新版 Jinja2 / Bootstrap 界面；逐文件来源、Git blob 和 SHA256 见 [server-ui/SOURCE.json](server-ui/SOURCE.json)。`app/static/` 对应 `server-ui/static/`，`app/templates/` 对应 `server-ui/templates/`。
+
+新版页面由[个人后端仓库](https://github.com/lizhengyi3003/linlang-vision-backend)中的 `app` 渲染和提供 `/static/` 资源。本目录用于前端源码镜像与对照，不是可直接打开的静态 HTML，也不进入 Vite 的 `dist/`。上线时由部署入口将页面、`/api/auth/*` 等业务接口及 WebSocket 路由转发到该后端；会话、权限、页面上下文和 WebSocket 配置由后端提供，不能用旧 Vue 的 `/api/me` 或 hash 路由替代。
+
+原 `src/`、测试和 Vite 构建完整保留。以下 Vue 构建、离线壳与请求预算说明针对原有 Vue 应用；不表示新版服务端页面已经切流或自动继承这些行为。实际生产版本和验证结果由部署交付记录确定。
+
 Vue 3、TypeScript 和 Vite 构建的单页应用，包含实时总览、识别档案、告警复核、分析智能体与权限管理界面。此仓库保存前端源码、离线恢复测试和构建 CI。
 
 业务 API、SQLite 数据、参考图片、模型、DSH 运行时和模型密钥由独立后端维护。浏览器无需配置模型 API 密钥或 Cloudflare 发布凭据。
