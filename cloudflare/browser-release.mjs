@@ -2,11 +2,14 @@ import {validStatus} from './release-safety.mjs';
 
 const ORIGIN='https://vision.feichuan.ltd';
 const SHA=/^[a-f0-9]{40}$/;
+const STATIC_BODY_LIMIT=2*1024*1024;
+const STATIC_BODY_TOTAL_LIMIT=4*1024*1024;
 export const OPERATOR_CONFIRMATION_TIMEOUT_MS=15*60*1000;
 const browserCodes=new Set(['UNCLASSIFIED','BROWSER_CHALLENGE_REJECTED','BROWSER_ROOT_NOT_VERIFIED',
   'BROWSER_STATUS_NOT_VERIFIED','BROWSER_TARGET_REJECTED','BROWSER_CHECK_TIMEOUT',
   'BROWSER_RESPONSE_TIMEOUT','BROWSER_RESPONSE_NOT_VERIFIED','BROWSER_PAGE_SCRIPT_ERROR',
   'BROWSER_ASSETS_NOT_VERIFIED','BROWSER_CHECK_FAILED','BROWSER_OPERATOR_REJECTED',
+  'BROWSER_PROFILE_INVALID','BROWSER_PROFILE_MISMATCH','BROWSER_SERVER_RENDERED_NOT_VERIFIED',
   'AGENT_APPROVAL_INVALID','AGENT_APPROVAL_MODE_INVALID','AGENT_APPROVAL_CONFIGURATION_INVALID',
   'AGENT_APPROVAL_CAPABILITY_MISSING','AGENT_APPROVAL_PIN_MISMATCH','AGENT_APPROVAL_ALREADY_USED',
   'AGENT_APPROVAL_CANCELLED','AGENT_APPROVAL_TIMEOUT','AGENT_APPROVAL_EXPIRED_OR_FOREIGN',
@@ -103,12 +106,70 @@ function checkRoot(value,sha) {
   if(value.status!==200 || value.media!=='text/html' || value.release!==sha
     || !value.csp || value.redirected || value.url!==ORIGIN+'/?release_probe='+sha) fail('BROWSER_ROOT_NOT_VERIFIED');
 }
+function checkServerRenderedRoot(value,sha) {
+  if(value.challenge==='challenge')fail('BROWSER_CHALLENGE_REJECTED');
+  let url;try{url=new URL(value.url);}catch{fail('BROWSER_SERVER_RENDERED_NOT_VERIFIED');}
+  const locationOk=url.origin===ORIGIN&&['/','/login'].includes(url.pathname)
+    &&(!value.redirected||requestRedirectedFrom(value.request,'/'));
+  const queryOk=url.pathname==='/login'||url.search==='?release_probe='+sha;
+  if(value.status!==200||value.media!=='text/html'||value.release!==sha||value.profile!=='server-rendered'
+    ||!value.csp||!locationOk||!queryOk)fail('BROWSER_SERVER_RENDERED_NOT_VERIFIED');
+}
+function requestRedirectedFrom(request,path){
+  try{
+    let current=request;
+    for(let depth=0;depth<10;depth++){
+      const previous=current?.redirectedFrom?.();if(!previous)return false;
+      const url=new URL(previous.url());if(url.origin===ORIGIN&&url.pathname===path)return true;
+      current=previous;
+    }
+  }catch{}
+  return false;
+}
 function checkStatus(value) {
   if(value?.challenge==='challenge') fail('BROWSER_CHALLENGE_REJECTED');
   if(value?.status!==200 || !textMatches(/^application\/(?:[\w.-]+\+)?json(?:;|$)/i,value.media)
     || !validStatus(value.data)) fail('BROWSER_STATUS_NOT_VERIFIED');
   return {home:value.data.home,api:value.data.api,models:{face:value.data.models.face,object:value.data.models.object},
     camera:value.data.camera,checked_at:value.data.checked_at,age_ms:value.data.age_ms,stale:value.data.stale};
+}
+function configuredBrowserProfile(environment){
+  let descriptor;try{descriptor=Object.getOwnPropertyDescriptor(environment,'CLASS_RELEASE_BROWSER_PROFILE');}
+  catch{fail('BROWSER_PROFILE_INVALID');}
+  if(!descriptor)return 'vue';
+  if(!('value'in descriptor)||!['vue','server-rendered'].includes(descriptor.value))fail('BROWSER_PROFILE_INVALID');
+  return descriptor.value;
+}
+function selectBrowserProfile(configured,purpose,marker){
+  if(configured==='server-rendered'){
+    if(purpose==='preflight'||purpose==='rollback'){
+      if(marker===undefined||marker===null||marker==='vue')return 'vue';
+      if(marker==='server-rendered')return 'server-rendered';
+      fail('BROWSER_PROFILE_MISMATCH');
+    }
+    if(marker!=='server-rendered')fail('BROWSER_PROFILE_MISMATCH');
+    return 'server-rendered';
+  }
+  if(marker==='server-rendered')fail('BROWSER_PROFILE_MISMATCH');
+  if(marker!==undefined&&marker!==null&&marker!=='vue')fail('BROWSER_PROFILE_MISMATCH');
+  return 'vue';
+}
+function verifyLoginContent(value){
+  return value?.form_id==='loginForm'&&value.username_field===true&&value.password_field===true
+    &&value.password_type==='password'&&value.submit_control===true&&value.heading===true&&value.body_content===true
+    &&value.static_paths?.includes('/static/vendor/bootstrap.bundle.min.js')
+    &&value.static_paths?.includes('/static/js/base.js')
+    &&value.static_paths?.some(path=>typeof path==='string'&&path.startsWith('/static/')&&path.endsWith('.css'));
+}
+function verifyServerStatic(checks){
+  const relevant=checks.filter(item=>item.expected);
+  const valid=item=>item.valid===true;
+  if(!relevant.length||relevant.some(item=>!valid(item)))fail('BROWSER_ASSETS_NOT_VERIFIED');
+  for(const path of ['/static/vendor/bootstrap.bundle.min.js','/static/js/base.js']){
+    if(!relevant.some(item=>item.path===path&&item.kind==='script'&&valid(item)))fail('BROWSER_ASSETS_NOT_VERIFIED');
+  }
+  if(!relevant.some(item=>item.kind==='stylesheet'&&item.path.startsWith('/static/')&&item.path.endsWith('.css')&&valid(item)))
+    fail('BROWSER_ASSETS_NOT_VERIFIED');
 }
 
 // Ordinary installed Edge, visible and fresh. No fingerprint/UA/proxy/TLS
@@ -123,7 +184,8 @@ export function createBrowserReleaseVerifier({chromium,confirm,environment=proce
   return async function verify({origin,sha,purpose='promotion'}) {
     if(origin!==ORIGIN || !textMatches(SHA,sha) || !['promotion','rollback','preflight','independent-review'].includes(purpose)) fail('BROWSER_TARGET_REJECTED');
     let browser,context,page,challengeSeen=false,pageErrors=0;
-    let assetChecks=[],generation=0,headerFailure=false;
+    let assetChecks=[],serverStaticChecks=[],serverStaticBytes=0,generation=0,headerFailure=false,activeProfile='vue';
+    let serverRenderedChecks=null;
     const responseChecks=new Set();
     const started=now();
     // The overall ceiling is fixed once. Machine checks before and after the
@@ -146,6 +208,7 @@ export function createBrowserReleaseVerifier({chromium,confirm,environment=proce
     const rootUrl=ORIGIN+'/?release_probe='+sha;
     const remaining=()=>Math.max(1,Math.min(20000,deadline-now()));
     try {
+      const requestedProfile=configuredBrowserProfile(environment);
       emit('progress');
       browser=await chromium.launch({channel:'msedge',headless:false,env:safeEnvironment(environment)});
       at('context');
@@ -168,7 +231,27 @@ export function createBrowserReleaseVerifier({chromium,confirm,environment=proce
           if(challenge==='challenge'){challengeSeen=true;return;}
           const request=response.request(),kind=request.resourceType();
           const resource=new URL(response.url());
-          if(!['script','stylesheet'].includes(kind) || resource.origin!==ORIGIN || !resource.pathname.startsWith('/assets/'))return;
+          if(resource.origin!==ORIGIN)return;
+          if(requestedProfile==='server-rendered'&&resource.pathname.startsWith('/static/')
+            &&(resource.pathname==='/static/vendor/bootstrap.bundle.min.js'||resource.pathname==='/static/js/base.js'
+              ||(kind==='stylesheet'&&resource.pathname.endsWith('.css')))){
+            const expected=resource.pathname==='/static/vendor/bootstrap.bundle.min.js'
+              ||resource.pathname==='/static/js/base.js'||resource.pathname.endsWith('.css');
+            const type=await response.headerValue('content-type')||'';
+            let valid=false,bytes=0;
+            if(expected&&['script','stylesheet'].includes(kind)&&response.status()===200&&!request.redirectedFrom()
+              &&(kind==='stylesheet'?/^text\/css(?:;|$)/i.test(type):/^(?:application|text)\/(?:javascript|ecmascript)(?:;|$)/i.test(type))){
+              const length=await response.headerValue('content-length');
+              if(length===null||!/^\d+$/.test(length)||Number(length)>STATIC_BODY_LIMIT)fail('BROWSER_ASSETS_NOT_VERIFIED');
+              const body=await response.body();bytes=body?.byteLength??-1;
+              valid=body instanceof Uint8Array&&bytes>0&&bytes<=STATIC_BODY_LIMIT
+                &&serverStaticBytes+bytes<=STATIC_BODY_TOTAL_LIMIT;
+              if(valid)serverStaticBytes+=bytes;
+            }
+            if(observedGeneration===generation)serverStaticChecks.push({path:resource.pathname,kind,expected,valid});
+            return;
+          }
+          if(!['script','stylesheet'].includes(kind) || !resource.pathname.startsWith('/assets/'))return;
           const type=await response.headerValue('content-type')||'';
           const valid=response.status()===200 && !request.redirectedFrom()
             && (kind==='stylesheet'?/^text\/css(?:;|$)/i.test(type):/^(?:application|text)\/(?:javascript|ecmascript)(?:;|$)/i.test(type));
@@ -193,7 +276,7 @@ export function createBrowserReleaseVerifier({chromium,confirm,environment=proce
         if(now()>=deadline) fail('BROWSER_CHECK_TIMEOUT');
         at('response-drain');
         await drainResponses();
-        generation++;assetChecks=[];
+        generation++;assetChecks=[];serverStaticChecks=[];serverStaticBytes=0;
         at('navigation');
         const response=await page.goto(rootUrl,{waitUntil:'commit',timeout:remaining()});
         if(!response) fail('BROWSER_ROOT_NOT_VERIFIED');
@@ -201,17 +284,27 @@ export function createBrowserReleaseVerifier({chromium,confirm,environment=proce
         const mitigation=await response.headerValue('cf-mitigated');
         if(mitigation==='challenge') challengeSeen=true;
         const rootResponse={status:response.status(),media:(await response.headerValue('content-type')||'').split(';')[0].trim().toLowerCase(),
-          release:await response.headerValue('x-class-release'),csp:Boolean((await response.headerValue('content-security-policy'))?.trim()),
-          challenge:mitigation,url:response.url(),redirected:Boolean(response.request().redirectedFrom())};
+          release:await response.headerValue('x-class-release'),profile:await response.headerValue('x-class-app-profile'),
+          csp:Boolean((await response.headerValue('content-security-policy'))?.trim()),
+          challenge:mitigation,url:response.url(),redirected:Boolean(response.request().redirectedFrom()),request:response.request()};
         observed={root_status:rootResponse.status,root_media:rootResponse.media==='text/html'?'html':'other',
           root_release_matches:rootResponse.release===sha,root_csp_present:rootResponse.csp,root_redirected:rootResponse.redirected};
-        checkRoot(rootResponse,sha);
+        activeProfile=selectBrowserProfile(requestedProfile,purpose,rootResponse.profile);
+        if(activeProfile==='server-rendered')checkServerRenderedRoot(rootResponse,sha);
+        else checkRoot(rootResponse,sha);
         if(challengeSeen) fail('BROWSER_CHALLENGE_REJECTED');
         at('dom-ready');
-        await page.waitForFunction(()=>{const app=document.querySelector('#app');return Boolean(app?.__vue_app__ && app.innerText?.trim().length>15
-          && document.querySelector('script[type=module][src]') && [...document.querySelectorAll('link[rel=stylesheet]')].length>0
-          && [...document.querySelectorAll('link[rel=stylesheet]')].every(link=>Boolean(link.sheet)));},
-          null,{timeout:remaining()});
+        if(activeProfile==='server-rendered'){
+          await page.waitForFunction(()=>{const form=document.querySelector('form#loginForm');return Boolean(form
+            &&form.querySelector('input#username')&&form.querySelector('input#password[type="password"]')
+            &&document.readyState==='complete');},
+            null,{timeout:remaining()});
+        }else{
+          await page.waitForFunction(()=>{const app=document.querySelector('#app');return Boolean(app?.__vue_app__ && app.innerText?.trim().length>15
+            && document.querySelector('script[type=module][src]') && [...document.querySelectorAll('link[rel=stylesheet]')].length>0
+            && [...document.querySelectorAll('link[rel=stylesheet]')].every(link=>Boolean(link.sheet)));},
+            null,{timeout:remaining()});
+        }
         if(pageErrors) fail('BROWSER_PAGE_SCRIPT_ERROR');
         at('response-drain');
         await drainResponses();
@@ -219,7 +312,43 @@ export function createBrowserReleaseVerifier({chromium,confirm,environment=proce
         const loaded=assetChecks;
         observed={...observed,asset_count:loaded.length,asset_failures:loaded.filter(value=>value!==true).length,page_error_count:pageErrors};
         if(challengeSeen)fail('BROWSER_CHALLENGE_REJECTED');
-        if(loaded.length<2 || loaded.some(success=>success!==true))fail('BROWSER_ASSETS_NOT_VERIFIED');
+        if(activeProfile==='server-rendered'){
+          verifyServerStatic(serverStaticChecks);
+          const login=await page.evaluate(()=>{
+            const form=document.querySelector('form#loginForm');
+            const username=form?.querySelector('input#username');
+            const password=form?.querySelector('input#password');
+            const staticPaths=[...document.querySelectorAll('script[src],link[rel="stylesheet"][href]')]
+              .map(node=>{try{return new URL(node.src||node.href,location.href).pathname;}catch{return '';}})
+              .filter(path=>path.startsWith('/static/'));
+            const inlineScripts=[...document.scripts].filter(script=>!script.src);
+            return {form_id:form?.id,username_field:username?.id==='username',password_field:password?.id==='password',
+              password_type:password?.type,submit_control:Boolean(form?.querySelector('button[type="submit"],input[type="submit"]')),
+              heading:[...document.querySelectorAll('h1,h2,h3,h4')].some(node=>node.innerText?.trim().length>0),
+              body_content:(document.body?.innerText||'').trim().length>15,inline_scripts_nonce:inlineScripts.every(script=>Boolean(script.nonce)),
+              static_paths:staticPaths};
+          });
+          if(!verifyLoginContent(login)||login.inline_scripts_nonce!==true)fail('BROWSER_SERVER_RENDERED_NOT_VERIFIED');
+          at('navigation');
+          const admin=await page.goto(ORIGIN+'/admin',{waitUntil:'commit',timeout:remaining()});
+          if(!admin)fail('BROWSER_SERVER_RENDERED_NOT_VERIFIED');
+          const adminMitigation=await admin.headerValue('cf-mitigated');
+          if(adminMitigation==='challenge')challengeSeen=true;
+          const adminType=(await admin.headerValue('content-type')||'').split(';')[0].trim().toLowerCase();
+          const adminUrl=new URL(admin.url());
+          let adminProtected=admin.status()===403&&/^application\/json(?:;|$)/i.test(adminType)
+            &&adminUrl.origin===ORIGIN&&adminUrl.pathname==='/admin';
+          if(admin.status()===200&&adminType==='text/html'){
+            const adminRelease=await admin.headerValue('x-class-release');
+            const adminProfile=await admin.headerValue('x-class-app-profile');
+            const adminCsp=Boolean((await admin.headerValue('content-security-policy'))?.trim());
+            adminProtected=adminUrl.origin===ORIGIN&&adminUrl.pathname==='/login'&&adminRelease===sha
+              &&adminProfile==='server-rendered'&&adminCsp&&requestRedirectedFrom(admin.request(),'/admin');
+          }
+          if(!adminProtected)fail('BROWSER_SERVER_RENDERED_NOT_VERIFIED');
+          serverRenderedChecks={login_form:true,admin_protected:true,static_assets:true};
+          await drainResponses();
+        }else if(loaded.length<2 || loaded.some(success=>success!==true))fail('BROWSER_ASSETS_NOT_VERIFIED');
         at('status-probe');const value=await page.evaluate(async statusUrl=>{
           const controller=new AbortController();
           let reader,timer;
@@ -261,6 +390,7 @@ export function createBrowserReleaseVerifier({chromium,confirm,environment=proce
           firstFailure??=item;lastFailure=item;retryCount++;
           emit('attempt-failure',{original:item.original});
           if(error?.code==='BROWSER_CHALLENGE_REJECTED' || challengeSeen) fail('BROWSER_CHALLENGE_REJECTED');
+          if(error?.code==='BROWSER_PROFILE_INVALID'||error?.code==='BROWSER_PROFILE_MISMATCH')fail(error.code);
           last=error?.code||'BROWSER_CHECK_FAILED';
           at('retry-wait');
           await sleep(Math.min(intervalMs,Math.max(0,deadline-now())));
@@ -302,10 +432,12 @@ export function createBrowserReleaseVerifier({chromium,confirm,environment=proce
         observed={...observed,page_error_count:pageErrors};
         if(pageErrors!==0)fail('BROWSER_PAGE_SCRIPT_ERROR');
       }
+      if(activeProfile==='server-rendered'&&pageErrors!==0)fail('BROWSER_PAGE_SCRIPT_ERROR');
       const result={verified:true,release:sha,...health,verification_method:'visible-edge-browser',
         operator_confirmed:purpose==='promotion',confirmed_at:new Date(now()).toISOString()};
       if(purpose==='independent-review')result.review_checks={root_200:true,release_header:true,
         status_json:true,assets:true,no_challenge:true,no_page_error:pageErrors===0};
+      if(serverRenderedChecks)result.server_rendered_checks=serverRenderedChecks;
       emit('success');
       result.diagnostic_delivery_failed=diagnosticDeliveryFailed;
       return result;

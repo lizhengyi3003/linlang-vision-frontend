@@ -10,16 +10,48 @@ const offline=()=>({site:'online',home:'unreachable',api:'unavailable',models:{f
   camera:'offline',checked_at:null,age_ms:null,stale:true});
 function fixture(options={}){
   let clock=1700000000000,route;const handlers={};
-  const state={launches:0,gotos:0,prompts:0,contextClosed:0,browserClosed:0};
+  const state={launches:0,gotos:0,urls:[],prompts:0,contextClosed:0,browserClosed:0};
   const emitChallenge=()=>handlers.response?.({request:()=>({resourceType:()=>options.challengeKind||'fetch',redirectedFrom:()=>null}),
     url:()=>origin+(options.challengePath||'/_service/status'),status:()=>200,
     headerValue:async name=>{await Promise.resolve();return name==='cf-mitigated'?'challenge':'application/json';}});
   const page={
     on(name,handler){handlers[name]=handler;},
     async goto(url){
-      state.gotos++;
+      state.gotos++;state.urls.push(url);
       if(options.gotoError)throw options.gotoError(state.gotos);
       if(options.autoChallenge)emitChallenge();
+      if(options.serverRendered===true&&state.gotos===1){
+        const rootRequest={url:()=>url,redirectedFrom:()=>null};
+        const finalUrl=options.rootDirect?url:origin+'/login';
+        const finalRequest={url:()=>finalUrl,redirectedFrom:()=>options.rootDirect?null:rootRequest};
+        for(const resource of [
+          ['script','/static/vendor/bootstrap.bundle.min.js','application/javascript'],
+          ['script','/static/js/base.js','application/javascript'],
+          ['stylesheet','/static/css/site.css','text/css'],
+        ]){
+          const [kind,path,media]=resource,body=new TextEncoder().encode('synthetic static body '+path);
+          if(path===options.missingStatic)continue;
+          handlers.response?.({request:()=>({resourceType:()=>kind,redirectedFrom:()=>null}),url:()=>origin+path,
+            status:()=>path===options.badStatic?404:200,body:async()=>path===options.emptyStatic?new Uint8Array():body,
+            headerValue:async name=>name==='content-type'?media:name==='content-length'?String(body.length):null});
+        }
+        const headers={'content-type':'text/html; charset=utf-8','x-class-release':options.old?'b'.repeat(40):sha,
+          'x-class-app-profile':options.profileMarker===undefined?'server-rendered':options.profileMarker,
+          'content-security-policy':"default-src 'self'",...options.root};
+        return {status:()=>200,url:()=>options.rootUrl||finalUrl,request:()=>finalRequest,
+          headerValue:async key=>headers[key]||null};
+      }
+      if(options.serverRendered===true&&state.gotos===2){
+        const adminUrl=origin+'/admin',loginUrl=origin+'/login';
+        const adminRequest={url:()=>adminUrl,redirectedFrom:()=>null};
+        const loginRequest={url:()=>loginUrl,redirectedFrom:()=>adminRequest};
+        const forbidden=options.adminMode==='forbidden';
+        return {status:()=>forbidden?403:options.adminMode==='open'?200:200,
+          url:()=>forbidden||options.adminMode==='open'?adminUrl:loginUrl,
+          request:()=>forbidden||options.adminMode==='open'?adminRequest:loginRequest,
+          headerValue:async name=>name==='content-type'?(forbidden?'application/json':'text/html'):
+            name==='x-class-release'?sha:name==='x-class-app-profile'?'server-rendered':name==='content-security-policy'?"default-src 'self'":null};
+      }
       for(const [kind,media] of [['script','application/javascript'],['stylesheet','text/css']]){
         handlers.response?.({request:()=>({resourceType:()=>kind,redirectedFrom:()=>null}),
           url:()=>origin+'/assets/'+kind,status:()=>options.assetFailure?404:200,
@@ -30,7 +62,13 @@ function fixture(options={}){
       return {status:()=>options.status||200,url:()=>options.redirectUrl||url,request:()=>({redirectedFrom:()=>options.redirected||null}),headerValue:async key=>headers[key]||null};
     },
     async waitForFunction(){if(options.empty)throw new Error('Empty app shell');},
-    async evaluate(){if(options.statusError)throw options.statusError;return {status:200,media:'application/json',data:offline(),...options.service};},
+    async evaluate(_fn,arg){
+      if(arg===undefined)return options.login||{form_id:'loginForm',username_field:true,password_field:true,password_type:'password',
+        submit_control:true,heading:true,body_content:true,inline_scripts_nonce:true,
+        static_paths:['/static/vendor/bootstrap.bundle.min.js','/static/js/base.js','/static/css/site.css']};
+      if(options.pageErrorDuringStatus)handlers.pageerror?.(new Error('synthetic-status-pageerror'));
+      if(options.statusError)throw options.statusError;return {status:200,media:'application/json',data:offline(),...options.service};
+    },
   };
   const context={async route(_pattern,fn){route=fn;},async newPage(){return page;},
     async close(){state.contextClosed++;if(options.contextCloseError)throw options.contextCloseError;}};
@@ -41,7 +79,9 @@ function fixture(options={}){
     return {async newContext(config){assert.equal(config.userAgent,undefined);assert.equal(config.storageState,undefined);return context;},
       async close(){state.browserClosed++;if(options.browserCloseError)throw options.browserCloseError;}};
   }};
-  const verify=createBrowserReleaseVerifier({chromium,environment:{PATH:'safe-path',CLOUDFLARE_API_TOKEN:'fake-cf',GH_TOKEN:'fake-gh'},
+  const environment={PATH:'safe-path',CLOUDFLARE_API_TOKEN:'fake-cf',GH_TOKEN:'fake-gh'};
+  if(Object.hasOwn(options,'profile'))environment.CLASS_RELEASE_BROWSER_PROFILE=options.profile;
+  const verify=createBrowserReleaseVerifier({chromium,environment,
     now:()=>clock,sleep:async ms=>{clock+=ms;},timeoutMs:60000,intervalMs:20000,
     onDiagnostic:options.onDiagnostic,
     getOperatorState:options.getOperatorState,
@@ -113,6 +153,59 @@ test('visible installed Edge requires explicit human confirmation and accepts HO
   const f=fixture();const result=await f.verify({origin,sha});
   assert.equal(result.verified,true);assert.equal(result.home,'unreachable');assert.equal(result.operator_confirmed,true);
   assert.equal(f.state.prompts,1);assert.equal(f.state.gotos,2);assert.equal(f.state.contextClosed,1);assert.equal(f.state.browserClosed,1);
+});
+test('server-rendered profile verifies release-bound login, same-origin static bodies, protected admin and bounded status',async()=>{
+  for(const adminMode of ['redirect','forbidden']){
+    const f=fixture({profile:'server-rendered',serverRendered:true,adminMode});
+    const result=await f.verify({origin,sha,purpose:'independent-review'});
+    assert.equal(result.verified,true);assert.deepEqual(result.server_rendered_checks,
+      {login_form:true,admin_protected:true,static_assets:true});
+    assert.deepEqual(result.review_checks,{root_200:true,release_header:true,status_json:true,assets:true,no_challenge:true,no_page_error:true});
+    assert.deepEqual(f.state.urls,[origin+'/?release_probe='+sha,origin+'/admin']);assert.equal(f.state.prompts,0);
+  }
+  const direct=fixture({profile:'server-rendered',serverRendered:true,rootDirect:true});
+  const directResult=await direct.verify({origin,sha,purpose:'preflight'});
+  assert.equal(directResult.server_rendered_checks.login_form,true);assert.equal(direct.state.urls[0],origin+'/?release_probe='+sha);
+});
+test('server-rendered profile remains opt-in and old Vue preflight/rollback use the unchanged verifier',async()=>{
+  for(const purpose of ['preflight','rollback']){
+    const f=fixture({profile:'server-rendered'}); // legacy Vue response has no profile marker
+    const result=await f.verify({origin,sha,purpose});
+    assert.equal(result.verified,true);assert.equal(result.server_rendered_checks,undefined);assert.equal(f.state.prompts,0);
+  }
+  const vue=fixture();const result=await vue.verify({origin,sha,purpose:'preflight'});
+  assert.equal(result.verified,true);assert.equal(result.server_rendered_checks,undefined);
+});
+test('browser profile option and response marker fail closed when invalid or mismatched',async()=>{
+  for(const profile of ['', 'Server-rendered','vue ']){
+    const f=fixture({profile});await assert.rejects(f.verify({origin,sha}),error=>error.code==='BROWSER_PROFILE_INVALID');
+    assert.equal(f.state.launches,0);
+  }
+  const newAppUnderVue=fixture({serverRendered:true});
+  await assert.rejects(newAppUnderVue.verify({origin,sha}),error=>error.code==='BROWSER_PROFILE_MISMATCH');
+  assert.equal(newAppUnderVue.state.prompts,0);
+  const oldAppUnderPromotion=fixture({profile:'server-rendered'});
+  await assert.rejects(oldAppUnderPromotion.verify({origin,sha}),error=>error.code==='BROWSER_PROFILE_MISMATCH');
+});
+test('server-rendered profile rejects wrong release, incomplete form, missing/empty static bodies and open admin',async()=>{
+  for(const options of [
+    {old:true},{login:{form_id:'loginForm',username_field:false,password_field:true,password_type:'password',submit_control:true,
+      heading:true,body_content:true,inline_scripts_nonce:true,static_paths:['/static/vendor/bootstrap.bundle.min.js','/static/js/base.js','/static/css/site.css']}},
+    {missingStatic:'/static/js/base.js'},{emptyStatic:'/static/css/site.css'},{badStatic:'/static/vendor/bootstrap.bundle.min.js'},
+    {adminMode:'open'},{root:{'content-security-policy':''}},{rootUrl:'https://other.invalid/login'},
+    {login:{form_id:'loginForm',username_field:true,password_field:true,password_type:'password',submit_control:true,
+      heading:true,body_content:true,inline_scripts_nonce:false,static_paths:['/static/vendor/bootstrap.bundle.min.js','/static/js/base.js','/static/css/site.css']}},
+    {service:{data:{...offline(),api:'unrecognized'}}},
+  ]){
+    const f=fixture({profile:'server-rendered',serverRendered:true,...options});
+    await assert.rejects(f.verify({origin,sha,purpose:'independent-review'}));
+  }
+});
+test('server-rendered profile keeps challenge sticky and rejects page errors during status',async()=>{
+  const challenged=fixture({profile:'server-rendered',serverRendered:true,autoChallenge:true});
+  await assert.rejects(challenged.verify({origin,sha,purpose:'independent-review'}),error=>error.code==='BROWSER_CHALLENGE_REJECTED');
+  const pageError=fixture({profile:'server-rendered',serverRendered:true,pageErrorDuringStatus:true});
+  await assert.rejects(pageError.verify({origin,sha,purpose:'independent-review'}),error=>error.code==='BROWSER_PAGE_SCRIPT_ERROR');
 });
 test('challenge headers are rejected even if HTTP 200 has correct-looking release headers',async()=>{
   for(const options of [{root:{'cf-mitigated':'challenge'}},{service:{challenge:'challenge'}}]){
