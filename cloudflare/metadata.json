@@ -3,7 +3,7 @@
   "compatibility_date": "2026-12-06",
   "bindings": [
     {"type": "plain_text", "name": "PUBLIC_ORIGIN", "text": "https://vision.feichuan.ltd"},
-    {"type": "plain_text", "name": "ORIGIN_URL", "text": "https://origin-vision.feichuan.ltd"},
+    {"type": "plain_text", "name": "ORIGIN_URL", "text": "https://origin-v11-vision.feichuan.ltd"},
     {"type": "plain_text", "name": "ORIGIN_APP_PROFILE", "text": "server-rendered"}
   ],
   "assets": {
