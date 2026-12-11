@@ -9,7 +9,7 @@
       账号生命周期与系统配置在此集中管控 · 当前登录管理员：<strong>{{ user.username }}</strong> · 禁用账号将即时强制下线
     </div>
   </div>
-  <button class="btn btn-outline-primary btn-sm" onclick="AdminApp.loadOverview()">刷新统计</button>
+  <button class="btn btn-outline-primary btn-sm" data-app-click="AdminApp.loadOverview" data-app-args="[]">刷新统计</button>
 </div>
 
 <h6 class="fw-bold mb-2">账号统计</h6>
@@ -66,5 +66,5 @@
 {% endblock %}
 
 {% block admin_js %}
-<script>document.addEventListener("DOMContentLoaded", () => AdminApp.loadOverview());</script>
+<script nonce="{{ csp_nonce }}">document.addEventListener("DOMContentLoaded", () => AdminApp.loadOverview());</script>
 {% endblock %}

@@ -37,7 +37,7 @@
       <input type="datetime-local" id="auditEnd" class="form-control form-control-sm" />
     </div>
     <div class="col-md-1">
-      <button class="btn btn-primary btn-sm w-100" onclick="AdminApp.queryChatAudit()">检索</button>
+      <button class="btn btn-primary btn-sm w-100" data-app-click="AdminApp.queryChatAudit" data-app-args="[]">检索</button>
     </div>
   </div>
 </div>
@@ -61,5 +61,5 @@
 {% endblock %}
 
 {% block admin_js %}
-<script>document.addEventListener("DOMContentLoaded", () => AdminApp.queryChatAudit());</script>
+<script nonce="{{ csp_nonce }}">document.addEventListener("DOMContentLoaded", () => AdminApp.queryChatAudit());</script>
 {% endblock %}

@@ -74,7 +74,7 @@
 <div class="panel-card p-3 mb-3">
   <div class="d-flex justify-content-between align-items-center mb-2">
     <h6 class="fw-bold mb-0">从筛查历史选取样本标注</h6>
-    <button class="btn btn-success btn-sm" onclick="AdminApp.exportDataset()">导出 YOLO 训练集 ZIP</button>
+    <button class="btn btn-success btn-sm" data-app-click="AdminApp.exportDataset" data-app-args="[]">导出 YOLO 训练集 ZIP</button>
   </div>
   <div class="table-responsive mb-3">
     <table class="table table-sm align-middle mb-0 small">
@@ -98,5 +98,5 @@
 {% endblock %}
 
 {% block admin_js %}
-<script>document.addEventListener("DOMContentLoaded", () => AdminApp.initAnnotationsPage());</script>
+<script nonce="{{ csp_nonce }}">document.addEventListener("DOMContentLoaded", () => AdminApp.initAnnotationsPage());</script>
 {% endblock %}

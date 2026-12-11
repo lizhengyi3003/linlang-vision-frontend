@@ -20,7 +20,7 @@
       <span>当前管理员：<strong>{{ user.username }}</strong></span>
       <span class="badge bg-danger">禁用账号将即时强制下线</span>
       <a href="/" class="btn btn-sm btn-outline-light">返回工作台</a>
-      <button type="button" class="btn btn-sm btn-danger" onclick="AppUtils.doLogout()">退出登录</button>
+      <button type="button" class="btn btn-sm btn-danger" data-app-click="AppUtils.doLogout" data-app-args="[]">退出登录</button>
     </div>
   </header>
 
@@ -45,21 +45,23 @@
 
   <footer class="site-footer d-flex justify-content-between align-items-center">
     <span>{{ sys_cfg.admin_footer }} · {{ admin_version }}</span>
-    <span>局域网内部部署 · 所有管理与审计查询操作均留痕审计</span>
+    <span>所有管理与审计查询操作均留痕审计</span>
   </footer>
 
-  <script>
+  <script nonce="{{ csp_nonce }}">
     window.APP_CONFIG = {
       wsPort: {{ ws_port | default(8001) }},
+      wsTokenQueryEnabled: {{ 'true' if ws_token_query_enabled else 'false' }},
+      wsPublicBase: {{ (ws_public_base | tojson) if ws_public_base else 'null' }},
       userId: {{ user.id }},
       username: {{ user.username | tojson }},
       role: {{ user.role | tojson }},
       isAdmin: true
     };
   </script>
-  <script src="/static/vendor/bootstrap.bundle.min.js"></script>
-  <script src="/static/js/base.js"></script>
-  <script src="/static/js/admin.js"></script>
+  <script nonce="{{ csp_nonce }}" src="/static/vendor/bootstrap.bundle.min.js"></script>
+  <script nonce="{{ csp_nonce }}" src="/static/js/base.js"></script>
+  <script nonce="{{ csp_nonce }}" src="/static/js/admin.js"></script>
   {% block admin_js %}{% endblock %}
 </body>
 </html>

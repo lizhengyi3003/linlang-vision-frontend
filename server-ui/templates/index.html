@@ -27,36 +27,36 @@
           <h4 class="fw-bold mb-1">工作台首页</h4>
           <div class="text-muted small">当前登录账号：<strong>{{ user.username }}</strong>（{{ user.role_label }}）</div>
         </div>
-        <button class="btn btn-outline-primary btn-sm" onclick="Workbench.loadHome()">刷新摘要</button>
+        <button class="btn btn-outline-primary btn-sm" data-app-click="Workbench.loadHome" data-app-args="[]">刷新摘要</button>
       </div>
 
       <div class="row g-3 mb-4">
         <div class="col-md-4 col-lg-3">
-          <div class="panel-card p-3 entry-card h-100" onclick="Workbench.switchTab('screening')">
+          <div class="panel-card p-3 entry-card h-100" data-app-click="Workbench.switchTab" data-app-args="[&quot;screening&quot;]">
             <div class="fw-bold text-primary mb-1">智能筛查</div>
             <div class="small text-muted">静态图片批量 / 视频抽帧 / 局域网摄像头实时检测「周sir」</div>
           </div>
         </div>
         <div class="col-md-4 col-lg-3">
-          <div class="panel-card p-3 entry-card h-100" onclick="Workbench.switchTab('flow')">
+          <div class="panel-card p-3 entry-card h-100" data-app-click="Workbench.switchTab" data-app-args="[&quot;flow&quot;]">
             <div class="fw-bold text-primary mb-1">人流统计</div>
             <div class="small text-muted">YuNet 人脸在场人数 + MediaPipe 10/30/60 分钟去重人流量</div>
           </div>
         </div>
         <div class="col-md-4 col-lg-3">
-          <div class="panel-card p-3 entry-card h-100" onclick="Workbench.switchTab('history')">
+          <div class="panel-card p-3 entry-card h-100" data-app-click="Workbench.switchTab" data-app-args="[&quot;history&quot;]">
             <div class="fw-bold text-primary mb-1">筛查历史</div>
             <div class="small text-muted">只读回看四类任务与命中抓拍，支持一键推送缉私办通</div>
           </div>
         </div>
         <div class="col-md-4 col-lg-3">
-          <div class="panel-card p-3 entry-card h-100" onclick="Workbench.switchTab('office')">
+          <div class="panel-card p-3 entry-card h-100" data-app-click="Workbench.switchTab" data-app-args="[&quot;office&quot;]">
             <div class="fw-bold text-primary mb-1">缉私办通</div>
             <div class="small text-muted">局域网内部 WebSocket 实时群聊与告警抓拍全员通报</div>
           </div>
         </div>
         <div class="col-md-4 col-lg-3">
-          <div class="panel-card p-3 entry-card h-100" onclick="Workbench.switchTab('agent')">
+          <div class="panel-card p-3 entry-card h-100" data-app-click="Workbench.switchTab" data-app-args="[&quot;agent&quot;]">
             <div class="fw-bold text-primary mb-1">缉私智能体</div>
             <div class="small text-muted">缉私领域文字问答与单图视觉语言大模型辅助研判</div>
           </div>
@@ -92,7 +92,7 @@
       <div class="panel-card p-3">
         <div class="d-flex justify-content-between align-items-center mb-3">
           <h6 class="fw-bold mb-0">最近命中摘要</h6>
-          <button class="btn btn-link btn-sm p-0" onclick="Workbench.switchTab('history')">查看全部筛查历史 →</button>
+          <button class="btn btn-link btn-sm p-0" data-app-click="Workbench.switchTab" data-app-args="[&quot;history&quot;]">查看全部筛查历史 →</button>
         </div>
         <div id="homeRecentHits" class="small text-muted">正在加载摘要...</div>
       </div>
@@ -127,8 +127,8 @@
               <div class="d-flex justify-content-between align-items-center">
                 <span id="staticFileSummary" class="small text-muted">尚未选择图片</span>
                 <div class="d-flex gap-2">
-                  <button class="btn btn-outline-secondary btn-sm" onclick="Workbench.clearStaticSelection()">清空选择</button>
-                  <button class="btn btn-primary btn-sm" id="btnRunStatic" onclick="Workbench.runStaticBatch()">开始批量比对</button>
+                  <button class="btn btn-outline-secondary btn-sm" data-app-click="Workbench.clearStaticSelection" data-app-args="[]">清空选择</button>
+                  <button class="btn btn-primary btn-sm" id="btnRunStatic" data-app-click="Workbench.runStaticBatch" data-app-args="[]">开始批量比对</button>
                 </div>
               </div>
             </div>
@@ -137,7 +137,7 @@
             <div id="modePanel-video_file" class="mode-panel d-none">
               <div class="input-group mb-2">
                 <input type="file" id="videoFileInput" class="form-control" accept="video/*,.mp4,.avi,.mov,.mkv" />
-                <button class="btn btn-primary" id="btnRunVideo" onclick="Workbench.runVideoScreening()">开始抽帧比对</button>
+                <button class="btn btn-primary" id="btnRunVideo" data-app-click="Workbench.runVideoScreening" data-app-args="[]">开始抽帧比对</button>
               </div>
               <div class="small text-muted">一次提交一个可解码视频，默认使用 YOLO11l 档逐帧检测并覆盖画面变化。</div>
             </div>
@@ -147,8 +147,8 @@
               <div class="input-group mb-2">
                 <span class="input-group-text">摄像头来源</span>
                 <input type="text" id="camSourceInput" class="form-control" placeholder="例如：0 或 rtsp://192.168.1.10/stream" />
-                <button class="btn btn-success" id="btnStartCam" onclick="Workbench.startCameraScreening()">开始实时比对</button>
-                <button class="btn btn-danger d-none" id="btnStopCam" onclick="Workbench.stopCameraScreening()">停止比对</button>
+                <button class="btn btn-success" id="btnStartCam" data-app-click="Workbench.startCameraScreening" data-app-args="[]">开始实时比对</button>
+                <button class="btn btn-danger d-none" id="btnStopCam" data-app-click="Workbench.stopCameraScreening" data-app-args="[]">停止比对</button>
               </div>
               <div class="small text-muted">实时模式默认加载 YOLO11n 档；检出「周sir」立即形成命中抓拍并写入筛查历史。</div>
             </div>
@@ -196,8 +196,8 @@
         <div class="input-group">
           <span class="input-group-text">摄像头来源</span>
           <input type="text" id="flowCameraSource" class="form-control" placeholder="填写摄像头编号（如 0）或局域网流地址" />
-          <button class="btn btn-success" id="btnStartFlow" onclick="Workbench.startFlow()">开始统计</button>
-          <button class="btn btn-danger d-none" id="btnStopFlow" onclick="Workbench.stopFlow()">停止统计</button>
+          <button class="btn btn-success" id="btnStartFlow" data-app-click="Workbench.startFlow" data-app-args="[]">开始统计</button>
+          <button class="btn btn-danger d-none" id="btnStopFlow" data-app-click="Workbench.stopFlow" data-app-args="[]">停止统计</button>
         </div>
       </div>
 
@@ -272,8 +272,8 @@
             </select>
           </div>
           <div class="col-md-4 d-flex gap-2">
-            <button class="btn btn-primary btn-sm" onclick="Workbench.loadHistory()">查询</button>
-            <button class="btn btn-outline-secondary btn-sm" onclick="Workbench.resetHistoryFilter()">重置</button>
+            <button class="btn btn-primary btn-sm" data-app-click="Workbench.loadHistory" data-app-args="[]">查询</button>
+            <button class="btn btn-outline-secondary btn-sm" data-app-click="Workbench.resetHistoryFilter" data-app-args="[]">重置</button>
           </div>
         </div>
       </div>
@@ -346,20 +346,20 @@
             <div id="officeChatStream" class="chat-stream mb-3"></div>
             <div class="d-flex flex-wrap gap-2 mb-2 align-items-center">
               <div class="btn-group btn-group-sm" role="group" aria-label="表情">
-                <button type="button" class="btn btn-outline-secondary" onclick="Workbench.sendOfficeEmoji('👍')">👍</button>
-                <button type="button" class="btn btn-outline-secondary" onclick="Workbench.sendOfficeEmoji('🚨')">🚨</button>
-                <button type="button" class="btn btn-outline-secondary" onclick="Workbench.sendOfficeEmoji('✅')">✅</button>
-                <button type="button" class="btn btn-outline-secondary" onclick="Workbench.sendOfficeEmoji('👀')">👀</button>
-                <button type="button" class="btn btn-outline-secondary" onclick="Workbench.sendOfficeEmoji('⚠️')">⚠️</button>
+                <button type="button" class="btn btn-outline-secondary" data-app-click="Workbench.sendOfficeEmoji" data-app-args="[&quot;👍&quot;]">👍</button>
+                <button type="button" class="btn btn-outline-secondary" data-app-click="Workbench.sendOfficeEmoji" data-app-args="[&quot;🚨&quot;]">🚨</button>
+                <button type="button" class="btn btn-outline-secondary" data-app-click="Workbench.sendOfficeEmoji" data-app-args="[&quot;✅&quot;]">✅</button>
+                <button type="button" class="btn btn-outline-secondary" data-app-click="Workbench.sendOfficeEmoji" data-app-args="[&quot;👀&quot;]">👀</button>
+                <button type="button" class="btn btn-outline-secondary" data-app-click="Workbench.sendOfficeEmoji" data-app-args="[&quot;⚠️&quot;]">⚠️</button>
               </div>
               <label class="btn btn-outline-primary btn-sm mb-0">
                 发送图片
-                <input type="file" id="officeImageInput" class="d-none" accept="image/*" onchange="Workbench.sendOfficeImage(this)" />
+                <input type="file" id="officeImageInput" class="d-none" accept="image/*" data-app-change="Workbench.sendOfficeImage" data-app-args="[]" data-app-element="true" />
               </label>
             </div>
             <div class="input-group">
               <input type="text" id="officeTextInput" class="form-control" placeholder="输入消息后按 Enter 发送（空文本不发送）" />
-              <button class="btn btn-primary" onclick="Workbench.sendOfficeText()">发送</button>
+              <button class="btn btn-primary" data-app-click="Workbench.sendOfficeText" data-app-args="[]">发送</button>
             </div>
           </div>
         </div>
@@ -373,7 +373,7 @@
           <h4 class="fw-bold mb-1">缉私智能体</h4>
           <div class="small text-muted">支持缉私领域纯文字问答与「最多 1 张抓拍/嫌疑人照片 + 文字」图像辅助研判 · 结论须人工核验</div>
         </div>
-        <button class="btn btn-outline-danger btn-sm" onclick="Workbench.clearAgentHistory()">清空会话</button>
+        <button class="btn btn-outline-danger btn-sm" data-app-click="Workbench.clearAgentHistory" data-app-args="[]">清空会话</button>
       </div>
 
       <div class="panel-card p-3">
@@ -381,14 +381,14 @@
         <div class="mb-2 d-flex align-items-center gap-2">
           <label class="btn btn-outline-secondary btn-sm mb-0">
             附带研判图片（最多 1 张）
-            <input type="file" id="agentImageInput" class="d-none" accept="image/*" multiple onchange="Workbench.onAgentImageSelect(this)" />
+            <input type="file" id="agentImageInput" class="d-none" accept="image/*" multiple data-app-change="Workbench.onAgentImageSelect" data-app-args="[]" data-app-element="true" />
           </label>
           <span id="agentImageLabel" class="small text-muted">未附带图片</span>
-          <button type="button" id="agentImageClear" class="btn btn-link btn-sm text-danger d-none p-0" onclick="Workbench.clearAgentImage()">移除</button>
+          <button type="button" id="agentImageClear" class="btn btn-link btn-sm text-danger d-none p-0" data-app-click="Workbench.clearAgentImage" data-app-args="[]">移除</button>
         </div>
         <div class="input-group">
           <textarea id="agentQuestionInput" class="form-control" rows="2" placeholder="输入缉私研判问题（Enter 发送，Shift+Enter 换行）"></textarea>
-          <button class="btn btn-primary px-4" id="btnAskAgent" onclick="Workbench.askAgent()">发送</button>
+          <button class="btn btn-primary px-4" id="btnAskAgent" data-app-click="Workbench.askAgent" data-app-args="[]">发送</button>
         </div>
       </div>
     </section>
@@ -412,5 +412,5 @@
 {% endblock %}
 
 {% block extra_js %}
-<script src="/static/js/workbench.js"></script>
+<script nonce="{{ csp_nonce }}" src="/static/js/workbench.js"></script>
 {% endblock %}

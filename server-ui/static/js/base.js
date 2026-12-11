@@ -62,11 +62,25 @@
 
   function buildWsUrl(path, token) {
     const cfg = global.APP_CONFIG || {};
+    const publicBase = String(cfg.wsPublicBase || "").trim().replace(/\/+$/, "");
+    if (publicBase) {
+      try {
+        const configured = new URL(publicBase + path);
+        if (configured.protocol === "ws:" || configured.protocol === "wss:") {
+          // The HttpOnly session cookie authenticates the same-origin socket;
+          // never put a session token in a URL that a proxy may log.
+          const configuredOrigin = `${configured.protocol === "wss:" ? "https:" : "http:"}//${configured.host}`;
+          if (configuredOrigin === window.location.origin) return configured.toString();
+        }
+      } catch (_) {}
+      throw new Error("WebSocket public base must match the page origin");
+    }
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
     const host = window.location.hostname || "127.0.0.1";
     const wsPort = cfg.wsPort || 8001;
-    const qs = token ? `?token=${encodeURIComponent(token)}` : "";
-    return `${proto}//${host}:${wsPort}${path}${qs}`;
+    const hostname = host.includes(":") ? `[${host.replace(/^\[|\]$/g, "")}]` : host;
+    const qs = token && cfg.wsTokenQueryEnabled ? `?token=${encodeURIComponent(token)}` : "";
+    return `${proto}//${hostname}:${wsPort}${path}${qs}`;
   }
 
   function connectChannelWS(path, token, handlers = {}) {
@@ -141,6 +155,53 @@
     };
   }
 
+  function installCspActionDelegates() {
+    const actionAllowlist = {
+      AppUtils: new Set(["doLogout"]),
+      Workbench: new Set([
+        "switchTab", "loadHome", "clearStaticSelection", "runStaticBatch", "runVideoScreening",
+        "startCameraScreening", "stopCameraScreening", "showStageImage", "startFlow", "stopFlow",
+        "loadHistory", "resetHistoryFilter", "pushToOffice", "sendOfficeText", "sendOfficeEmoji",
+        "sendOfficeImage", "onAgentImageSelect", "clearAgentImage", "askAgent", "clearAgentHistory",
+        "previewImage",
+      ]),
+      AdminApp: new Set([
+        "loadOverview", "loadUsers", "resetUserFilter", "createUser", "resetPassword",
+        "toggleUserStatus", "queryChatAudit", "initLlmConfig", "initAnnotationsPage",
+        "activateModel", "annotateItem", "exportDataset",
+      ]),
+    };
+    const invoke = (eventName, event) => {
+      const target = event.target && typeof event.target.closest === "function"
+        ? event.target.closest(`[data-app-${eventName}]`) : null;
+      if (!target || target.disabled) return;
+      const binding = target.getAttribute(`data-app-${eventName}`) || "";
+      const split = binding.indexOf(".");
+      if (split < 1) return;
+      const namespace = binding.slice(0, split);
+      const method = binding.slice(split + 1);
+      if (!Object.hasOwn(actionAllowlist, namespace) || !actionAllowlist[namespace].has(method)) return;
+      const allowed = namespace === "AppUtils" ? global.AppUtils
+        : namespace === "Workbench" ? global.Workbench
+          : namespace === "AdminApp" ? global.AdminApp : null;
+      if (!allowed || !/^[A-Za-z][A-Za-z0-9]*$/.test(method) || typeof allowed[method] !== "function") return;
+      let args = [];
+      try {
+        const parsed = JSON.parse(target.getAttribute("data-app-args") || "[]");
+        if (!Array.isArray(parsed) || parsed.length > 4
+            || parsed.some((value) => !["string", "number", "boolean"].includes(typeof value))) return;
+        args = parsed;
+      } catch (_) { return; }
+      if (eventName === "change" && target.dataset.appElement === "true") {
+        if (args.length !== 0 || !["onAgentImageSelect", "sendOfficeImage"].includes(method)) return;
+        args.push(target);
+      }
+      allowed[method](...args);
+    };
+    document.addEventListener("click", (event) => invoke("click", event));
+    document.addEventListener("change", (event) => invoke("change", event));
+  }
+
   async function doLogout() {
     try {
       await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
@@ -157,4 +218,5 @@
     connectChannelWS,
     doLogout,
   };
+  installCspActionDelegates();
 })(window);

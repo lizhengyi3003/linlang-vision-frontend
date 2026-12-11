@@ -36,5 +36,5 @@
 {% endblock %}
 
 {% block admin_js %}
-<script>document.addEventListener("DOMContentLoaded", () => AdminApp.initLlmConfig());</script>
+<script nonce="{{ csp_nonce }}">document.addEventListener("DOMContentLoaded", () => AdminApp.initLlmConfig());</script>
 {% endblock %}

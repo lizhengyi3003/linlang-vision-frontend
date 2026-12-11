@@ -41,8 +41,8 @@ window.AdminApp = (function () {
         ? `<span class="badge bg-info text-dark">当前账号</span>
            <button class="btn btn-outline-secondary btn-sm ms-1" disabled>重置密码</button>
            <button class="btn btn-outline-danger btn-sm ms-1" disabled>禁用</button>`
-        : `<button class="btn btn-outline-primary btn-sm" onclick="AdminApp.resetPassword(${u.id}, '${escapeHtml(u.username)}')">重置密码</button>
-           <button class="btn btn-sm ms-1 ${u.enabled ? "btn-outline-danger" : "btn-outline-success"}" onclick="AdminApp.toggleUserStatus(${u.id}, ${!u.enabled})">${u.enabled ? "禁用" : "启用"}</button>`;
+        : `<button class="btn btn-outline-primary btn-sm" data-app-click="AdminApp.resetPassword" data-app-args="${escapeHtml(JSON.stringify([u.id, u.username]))}">重置密码</button>
+           <button class="btn btn-sm ms-1 ${u.enabled ? "btn-outline-danger" : "btn-outline-success"}" data-app-click="AdminApp.toggleUserStatus" data-app-args="${escapeHtml(JSON.stringify([u.id, !u.enabled]))}">${u.enabled ? "禁用" : "启用"}</button>`;
       return `<tr>
         <td>${u.id}</td>
         <td><strong>${escapeHtml(u.username)}</strong></td>
@@ -239,7 +239,7 @@ window.AdminApp = (function () {
         <td>${v.file_exists ? `<span class="badge bg-success">可用</span>` : `<span class="badge bg-warning text-dark">缺失</span>`}</td>
         <td>${v.active_modes.length ? escapeHtml(v.active_modes.join(", ")) : `<span class="text-muted">未绑定</span>`}</td>
         <td>
-          ${v.is_active ? `<span class="badge bg-primary">当前生效</span>` : `<button class="btn btn-outline-primary btn-sm" onclick="AdminApp.activateModel('${v.id}')">切换生效</button>`}
+          ${v.is_active ? `<span class="badge bg-primary">当前生效</span>` : `<button class="btn btn-outline-primary btn-sm" data-app-click="AdminApp.activateModel" data-app-args="${escapeHtml(JSON.stringify([v.id]))}">切换生效</button>`}
         </td>
       </tr>`).join("");
   }
@@ -273,8 +273,8 @@ window.AdminApp = (function () {
           <td>${it.status === "hit" ? `<span class="badge bg-danger">命中</span>` : `<span class="badge bg-secondary">未命中</span>`}</td>
           <td>${escapeHtml(it.operator_name || "")}</td>
           <td class="d-flex gap-1">
-            <button class="btn btn-outline-danger btn-sm" onclick="AdminApp.annotateItem('${it.id}','周sir')">标为周sir</button>
-            <button class="btn btn-outline-secondary btn-sm" onclick="AdminApp.annotateItem('${it.id}','false_positive')">确认误报</button>
+            <button class="btn btn-outline-danger btn-sm" data-app-click="AdminApp.annotateItem" data-app-args="${escapeHtml(JSON.stringify([it.id, "周sir"]))}">标为周sir</button>
+            <button class="btn btn-outline-secondary btn-sm" data-app-click="AdminApp.annotateItem" data-app-args="${escapeHtml(JSON.stringify([it.id, "false_positive"]))}">确认误报</button>
           </td>
         </tr>`).join("")
       : `<tr><td colspan="5" class="text-center text-muted py-2">暂无可标注的历史抓拍</td></tr>`;

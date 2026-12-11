@@ -112,13 +112,13 @@ window.Workbench = (function () {
       holder.innerHTML = `<div class="row g-2">${items.map((it) => `
         <div class="col-md-6">
           <div class="border rounded p-2 d-flex align-items-center gap-2 bg-light">
-            ${it.annotated_url ? `<img src="${it.annotated_url}" class="thumb-img" onclick="Workbench.previewImage('${it.annotated_url}','${escapeHtml(it.item_label)}')" />` : `<div class="thumb-img d-flex align-items-center justify-content-center text-muted small">无图</div>`}
+            ${it.annotated_url ? `<img src="${it.annotated_url}" class="thumb-img" data-app-click="Workbench.previewImage" data-app-args="${escapeHtml(JSON.stringify([it.annotated_url, it.item_label]))}" />` : `<div class="thumb-img d-flex align-items-center justify-content-center text-muted small">无图</div>`}
             <div class="flex-grow-1 small">
               <div class="fw-semibold text-danger">检出「周sir」· ${escapeHtml(it.task_type_label || it.task_type)}</div>
               <div class="text-muted">${escapeHtml(it.source_label || it.item_label)}</div>
               <div class="text-muted">${fmtTime(it.created_at)} · ${escapeHtml(it.operator_name || "")}</div>
             </div>
-            <button class="btn btn-outline-primary btn-sm" onclick="Workbench.switchTab('history')">详情</button>
+            <button class="btn btn-outline-primary btn-sm" data-app-click="Workbench.switchTab" data-app-args="${escapeHtml(JSON.stringify(['history']))}">详情</button>
           </div>
         </div>`).join("")}</div>`;
     } catch (err) {
@@ -205,8 +205,8 @@ window.Workbench = (function () {
         ${item.error_reason ? `<div class="text-danger">${escapeHtml(item.error_reason)}</div>` : ""}
       </div>
       <div class="d-flex gap-1">
-        ${item.annotated_url ? `<button class="btn btn-outline-secondary btn-sm" onclick="Workbench.showStageImage('${item.annotated_url}','${escapeHtml(item.item_label)}')">查看</button>` : ""}
-        ${item.status === "hit" ? `<button class="btn btn-outline-danger btn-sm" onclick="Workbench.pushToOffice('${item.id}')">推送办通</button>` : ""}
+        ${item.annotated_url ? `<button class="btn btn-outline-secondary btn-sm" data-app-click="Workbench.showStageImage" data-app-args="${escapeHtml(JSON.stringify([item.annotated_url, item.item_label]))}">查看</button>` : ""}
+        ${item.status === "hit" ? `<button class="btn btn-outline-danger btn-sm" data-app-click="Workbench.pushToOffice" data-app-args="${escapeHtml(JSON.stringify([item.id]))}">推送办通</button>` : ""}
       </div>`;
     list.prepend(row);
   }
@@ -396,13 +396,13 @@ window.Workbench = (function () {
             el.className = "border border-danger rounded p-2 mb-2 d-flex align-items-center justify-content-between gap-2 bg-danger-subtle";
             el.innerHTML = `
               <div class="d-flex align-items-center gap-2">
-                ${d.alert_item.annotated_url ? `<img src="${d.alert_item.annotated_url}" class="thumb-img" onclick="Workbench.previewImage('${d.alert_item.annotated_url}','人流告警抓拍')" />` : ""}
+                ${d.alert_item.annotated_url ? `<img src="${d.alert_item.annotated_url}" class="thumb-img" data-app-click="Workbench.previewImage" data-app-args="${escapeHtml(JSON.stringify([d.alert_item.annotated_url, "人流告警抓拍"]))}" />` : ""}
                 <div>
                   <div class="fw-bold text-danger">检出「周sir」</div>
                   <div class="text-muted">${fmtTime(d.alert_item.created_at)}</div>
                 </div>
               </div>
-              <button class="btn btn-danger btn-sm" onclick="Workbench.pushToOffice('${d.alert_item.id}')">一键推送办通</button>`;
+              <button class="btn btn-danger btn-sm" data-app-click="Workbench.pushToOffice" data-app-args="${escapeHtml(JSON.stringify([d.alert_item.id]))}">一键推送办通</button>`;
             box.prepend(el);
           }
         }
@@ -430,7 +430,7 @@ window.Workbench = (function () {
             ${it.capture_missing
               ? `<span class="badge bg-secondary">原图不可用</span>`
               : it.annotated_url
-                ? `<img src="${it.annotated_url}" class="thumb-img" onclick="Workbench.previewImage('${it.annotated_url}','${escapeHtml(it.item_label)}')" />`
+                ? `<img src="${it.annotated_url}" class="thumb-img" data-app-click="Workbench.previewImage" data-app-args="${escapeHtml(JSON.stringify([it.annotated_url, it.item_label]))}" />`
                 : `<span class="text-muted">-</span>`}
           </td>
           <td>
@@ -452,7 +452,7 @@ window.Workbench = (function () {
           </td>
           <td>
             ${it.status === "hit"
-              ? `<button class="btn btn-sm ${it.pushed_to_office ? "btn-outline-danger" : "btn-danger"}" onclick="Workbench.pushToOffice('${it.id}')">${it.pushed_to_office ? "再次推送办通" : "一键推送办通"}</button>`
+              ? `<button class="btn btn-sm ${it.pushed_to_office ? "btn-outline-danger" : "btn-danger"}" data-app-click="Workbench.pushToOffice" data-app-args="${escapeHtml(JSON.stringify([it.id]))}">${it.pushed_to_office ? "再次推送办通" : "一键推送办通"}</button>`
               : `<span class="text-muted">只读</span>`}
           </td>
         </tr>`).join("");
@@ -558,7 +558,7 @@ window.Workbench = (function () {
       if (m.content) bodyHtml += `<div style="white-space:pre-wrap;">${escapeHtml(m.content)}</div>`;
       if (m.file_url) {
         bodyHtml += `<div class="mt-2">
-          <img src="${m.file_url}" class="img-fluid rounded border" style="max-height:220px;cursor:pointer;" onclick="Workbench.previewImage('${m.file_url}','${escapeHtml(m.file_name || "图片")}')" />
+          <img src="${m.file_url}" class="img-fluid rounded border" style="max-height:220px;cursor:pointer;" data-app-click="Workbench.previewImage" data-app-args="${escapeHtml(JSON.stringify([m.file_url, m.file_name || "图片"]))}" />
           <div class="small text-muted mt-1">${escapeHtml(m.file_name || "")}</div>
         </div>`;
       } else if (m.file_missing) {

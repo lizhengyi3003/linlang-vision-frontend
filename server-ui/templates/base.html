@@ -25,7 +25,7 @@
       {% if user.is_admin %}
       <a href="/admin" class="btn btn-sm btn-outline-light">进入管理端</a>
       {% endif %}
-      <button type="button" class="btn btn-sm btn-danger" onclick="AppUtils.doLogout()">退出登录</button>
+      <button type="button" class="btn btn-sm btn-danger" data-app-click="AppUtils.doLogout" data-app-args="[]">退出登录</button>
     </div>
   </header>
   {% endif %}
@@ -37,22 +37,24 @@
   {% if user %}
   <footer class="site-footer d-flex justify-content-between align-items-center">
     <span>{{ sys_cfg.workbench_footer }} · {{ workbench_version }}</span>
-    <span>局域网内部部署 · 识别与智能体结果须人工核验</span>
+    <span>识别与智能体结果须人工核验</span>
   </footer>
   {% endif %}
   {% endblock %}
 
-  <script>
+  <script nonce="{{ csp_nonce }}">
     window.APP_CONFIG = {
       wsPort: {{ ws_port | default(8001) }},
+      wsTokenQueryEnabled: {{ 'true' if ws_token_query_enabled else 'false' }},
+      wsPublicBase: {{ (ws_public_base | tojson) if ws_public_base else 'null' }},
       userId: {{ user.id if user else 'null' }},
       username: {{ (user.username | tojson) if user else 'null' }},
       role: {{ (user.role | tojson) if user else 'null' }},
       isAdmin: {{ 'true' if (user and user.is_admin) else 'false' }}
     };
   </script>
-  <script src="/static/vendor/bootstrap.bundle.min.js"></script>
-  <script src="/static/js/base.js"></script>
+  <script nonce="{{ csp_nonce }}" src="/static/vendor/bootstrap.bundle.min.js"></script>
+  <script nonce="{{ csp_nonce }}" src="/static/js/base.js"></script>
   {% block extra_js %}{% endblock %}
 </body>
 </html>

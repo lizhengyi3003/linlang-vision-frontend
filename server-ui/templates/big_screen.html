@@ -135,5 +135,5 @@
 {% endblock %}
 
 {% block extra_js %}
-<script src="/static/js/big_screen.js"></script>
+<script nonce="{{ csp_nonce }}" src="/static/js/big_screen.js"></script>
 {% endblock %}

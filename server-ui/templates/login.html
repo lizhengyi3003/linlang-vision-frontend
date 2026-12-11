@@ -11,7 +11,7 @@
       <img src="{{ sys_cfg.icon_url }}" alt="系统图标" style="width:48px;height:48px;object-fit:cover;border-radius:10px;" class="mb-2" />
       {% endif %}
       <h4 class="fw-bold text-dark mb-1">{{ sys_cfg.system_name }}</h4>
-      <div class="text-muted small">局域网内部部署 · 仅受录且启用账号可登录</div>
+      <div class="text-muted small">仅受邀且启用账号可登录</div>
     </div>
 
     <div id="loginAlert" class="alert alert-danger d-none py-2 small"></div>
@@ -36,7 +36,7 @@
 {% endblock %}
 
 {% block extra_js %}
-<script>
+<script nonce="{{ csp_nonce }}">
 document.getElementById("loginForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   const alertEl = document.getElementById("loginAlert");
@@ -61,7 +61,7 @@ document.getElementById("loginForm").addEventListener("submit", async (e) => {
     }
     window.location.href = "/";
   } catch (err) {
-    alertEl.textContent = "网络连接异常，请检查局域网服务状态";
+    alertEl.textContent = "网络连接异常，请检查服务状态";
     alertEl.classList.remove("d-none");
   } finally {
     btn.disabled = false;
