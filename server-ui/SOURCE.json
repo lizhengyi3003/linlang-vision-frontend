@@ -312,7 +312,6 @@
   "finalBackendSource": {
     "repository": "lizhengyi3003/linlang-vision-backend",
     "commit": "867f8e1ba6470fd79ff5e2ab176c2fb8cbbcabea",
-    "parent": "6022853df22ade299ecaf8b94977db56aa04f3b6",
     "tree": "7e90a768628f4f7141c23aeb95ee7f382dfedf6d",
     "hostedCi": {
       "run": 48720775126,
@@ -323,13 +322,19 @@
       "appArtifactDigest": "sha256:b01ff8bd202dd19242edc8ef19619458c3e1ba1468d53876e657178d2fb0f466",
       "backendArtifactId": 16490730456,
       "backendArtifactDigest": "sha256:0be706e56418ddcd18e24b6c28b23864beb64f8714f5a839303c5dad0c280e35"
-    }
+    },
+    "parents": [
+      "6563af916f166f524cdb518df772b14a202dc352",
+      "1504cf8200378dbebcd2f8f5d3d668cfec999148"
+    ],
+    "featureParent": "6022853df22ade299ecaf8b94977db56aa04f3b6"
   },
   "checks": {
     "finalSourceCommit": "867f8e1ba6470fd79ff5e2ab176c2fb8cbbcabea",
     "finalMirrorBlobMatches": 17,
     "finalChangedFilesMirrored": 13,
-    "provenanceUpdatedToFinalBackendMain": true
+    "provenanceUpdatedToFinalBackendMain": true,
+    "provenanceParentCorrected": true
   },
   "initialTrainingSource": {
     "commit": "e7fc07cc7795b5464ea2d43d340ee2a50d637899",
