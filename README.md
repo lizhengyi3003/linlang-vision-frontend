@@ -152,3 +152,8 @@ node cloudflare/browser-offline-smoke.cjs
 本地 `node:test` 通过 fake fetch、时钟、SSE/WS、MediaStream 和 Vue renderer/SSR 检查离线状态、认证分型、取消/迟到响应、恢复顺序、无写入重放、预览限频与模板提示。它们不替代真实 Cloudflare Tunnel、Cookie/Origin、长聊天、上传、HOME 关机恢复及浏览器摄像头的端到端验收。
 
 导出基线来自原项目 `frontend/`，保留原锁文件与依赖版本；原训练平台仓库及其未提交改动仍单独保留。前端离线改动 7 个源码文件加测试的 SHA256 聚合基线为 `b5c0909f53fa6765288ca2e76abe55e4dcbc24db09220a9d702f1268734fd8ac`。
+
+
+## 项目维护
+
+[开发与自动化约定](docs/DEVELOPMENT.md) · [项目导航](https://github.com/lizhengyi3003)
