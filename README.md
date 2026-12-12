@@ -34,7 +34,7 @@ tests/offline.test.mjs  离线、认证、取消、恢复及预览限频测试
 .github/workflows/ci.yml  构建测试与制品接口
 ```
 
-`cloudflare/` 与 `.github/workflows/deploy.yml` 由部署负责人独立维护。前端导出和构建不得覆盖这些文件。
+`cloudflare/` 与 `.github/workflows/deploy.yml` 保存网关、发布门禁与工作流，由部署负责人维护。前端导出和构建不得覆盖这些文件。
 
 ## 同源运行契约
 
@@ -102,13 +102,13 @@ tests/offline.test.mjs  离线、认证、取消、恢复及预览限频测试
 
 发布链为用户自有 `lizhengyi3003/linlang-vision-frontend` 的 **Frontend CI → Deploy Cloudflare**。部署工作流独立验证本仓库、main、成功结论和确切 `head_sha`，仅消费对应成功 CI run 的 `frontend-dist` 制品；PR 产生的成功制品不构成生产发布授权。构建 CI 不使用生产 Secrets，也不包含发布步骤。
 
-本分支将 Deploy Cloudflare 收紧为 **仅上传未部署的候选 version**：绑定源 dist 的完整 attempt、artifact digest 和文件树，再由本机受信控制器完成原生核对、可见 Edge 检查与人工确认。绿色准备 job 不代表生产已切流或已健康。共享 BFM 保持原状，challenge 一律不能作为成功。完整操作及故障边界见 [发布门禁说明](cloudflare/RELEASE_GATE.md)。
+当前 main 的 Deploy Cloudflare **仅上传未部署的候选 version**：绑定源 dist 的完整 attempt、artifact digest 和文件树，再由本机受信控制器完成原生核对、可见 Edge 检查与人工确认。绿色准备 job 不代表生产已切流或已健康。真正提升只能由受信操作员按门禁说明，在独立干净 checkout 的交互终端与正常可见 Edge 中确认；候选必须仍对应当前 main，且未超过 24 小时有效期。不要用合并、重新触发工作流或绿色 CI 代替人工提升确认。共享 BFM 保持原状，challenge 一律不能作为成功。完整操作及故障边界见 [发布门禁说明](cloudflare/RELEASE_GATE.md)。
 
 前后端仓库已于 2026-12-06 完成用户自有 **public** 可见性设置（后端为 `lizhengyi3003/linlang-vision-backend`）。旧训练平台仓库仅作保留来源，不参与推送或 Cloudflare 构建。根据部署负责人交接，实际发布使用 GitHub Actions，Cloudflare 原生 Workers Builds 连接为 `[]`，无训练仓库关联，也没有第二条原生 Git 自动发布入口。本次文档任务不变更仓库可见性或部署关联。
 
 前端部署仅使用 GitHub Secret `CLOUDFLARE_API_TOKEN`，权限限定为指定 Cloudflare 账户的 **Workers Scripts Write**；GitHub vars 为 `CLOUDFLARE_ACCOUNT_ID`、`CLOUDFLARE_WORKER_NAME`、`PUBLIC_SITE_URL`。此发布身份到期日为 **2027-12-06**，应在到期前轮换。不向此工作流放入模型 API key、Access service token 值、DNS 或账单权限。
 
-部署负责人提供的 2026-12-06 成功记录如下；这些属于交接证据，本次浏览器 QA 不重复执行发布：
+以下是部署负责人提供的 2026-12-06 **历史**成功记录，保留用于追溯，不代表当前在服版本。当前生产源码须由部署负责人从原生 deployment/version、release 标记和发布回执核对，不能按仓库 main、候选或下表推定：
 
 | 项目 | 已交接标识 |
 | --- | --- |
@@ -125,18 +125,19 @@ tests/offline.test.mjs  离线、认证、取消、恢复及预览限频测试
 
 `cloudflare/browser-offline-smoke.cjs` 可复用已安装的 Playwright，以全新 Edge profile 检查离线界面。`QA_SCENARIO=login` 只执行新增的虚构账号登录提交测试；`shell` 保留已有 root/hash 打开场景，`all` 为两者（默认）。
 
-本地制品模式示例（PowerShell）：
+本地制品模式示例（PowerShell；先按上文构建 `dist/`，替换模块路径占位符，不要求其他项目的 checkout）：
 
 ```powershell
-$env:QA_PLAYWRIGHT_MODULE = 'D:/project/web/dsh-market/frontend/node_modules/@playwright/test'
-$env:QA_DIST = 'D:/project/class/2026-shixun/.vm-migration/deploy-20261206-155348/github-frontend-eeb63ba'
-$env:QA_OUTPUT = 'D:/project/class/2026-shixun/.vm-migration/deploy-20261206-155348/browser-qa'
+# 若 @playwright/test 不在正常模块搜索路径，指定本机已安装模块的绝对路径。
+$env:QA_PLAYWRIGHT_MODULE = '<已安装的 @playwright/test 模块绝对路径>'
+$env:QA_DIST = (Resolve-Path './dist').Path
+$env:QA_OUTPUT = Join-Path $env:TEMP 'linlang-vision-browser-qa'
 $env:QA_SCENARIO = 'login'
 Remove-Item Env:QA_URL -ErrorAction SilentlyContinue
 node cloudflare/browser-offline-smoke.cjs
 ```
 
-未来公开静态入口可用后，可用同一脚本验证其静态资源；URL 必须是无凭据、无路径/query/hash 的 HTTP(S) origin：
+公开静态入口模式仍只验证隔离模拟下的静态资源和离线界面；URL 必须是无凭据、无路径/query/hash 的 HTTP(S) origin：
 
 ```powershell
 $env:QA_URL = 'https://vision.feichuan.ltd'
@@ -145,11 +146,13 @@ node cloudflare/browser-offline-smoke.cjs
 
 `QA_URL` 模式只在该新浏览器上下文模拟 `/_service/status` 为 HOME 不可达、`/api` 为 503；业务请求即使意外发起也会被拦截，WebSocket 被隔离且摄像头调用被拒绝，不向真实 HOME 提交账号或模型请求。测试只填脚本内的虚构凭据，检查可见的 `role=alert` 不可达提示、登录壳继续可见、零业务请求/写入、零摄像头/WS 尝试和零未捕获页面异常。报告与截图写到 `QA_OUTPUT`，明确标记 `simulationOnly: true` 和 `realHomeShutdownTested: false`。
 
-2026-12-06 新增登录场景已分别在上述 GitHub 制品的本地模式、`QA_URL` 指向独立本地静态 fixture 的模式通过：不可达 `role=alert` 可见，业务请求/写入、WS/摄像头尝试、页面异常均为 0。URL 模式的 fixture 另外确认只收到 3 个静态请求，未收到状态/API/WS 请求。两次均使用全新 Edge profile，仅运行 `login` 场景；未来公网域名、真实 HOME 关机或公网长链路不在此次证据范围内。
+2026-12-06 新增登录场景已分别在上述 GitHub 制品的本地模式、`QA_URL` 指向独立本地静态 fixture 的模式通过：不可达 `role=alert` 可见，业务请求/写入、WS/摄像头尝试、页面异常均为 0。URL 模式的 fixture 另外确认只收到 3 个静态请求，未收到状态/API/WS 请求。两次均使用全新 Edge profile，仅运行 `login` 场景；这些历史 fixture 结果不证明公网入口、真实 HOME 关机或公网长链路通过。后续每份 QA 结果仍须绑定实际制品或源码 SHA，不能跨版本沿用。
 
 ## 当前验证范围
 
-本地 `node:test` 通过 fake fetch、时钟、SSE/WS、MediaStream 和 Vue renderer/SSR 检查离线状态、认证分型、取消/迟到响应、恢复顺序、无写入重放、预览限频与模板提示。它们不替代真实 Cloudflare Tunnel、Cookie/Origin、长聊天、上传、HOME 关机恢复及浏览器摄像头的端到端验收。
+本地 `node:test` 通过 fake fetch、时钟、SSE/WS、MediaStream 和 Vue renderer/SSR 检查离线状态、认证分型、取消/迟到响应、恢复顺序、无写入重放、预览限频与模板提示。当前 main 也包含账号本地筛选及当前账号禁自停用、聊天 Enter/Shift+Enter 与 IME 守卫、采集中显式切换设备的源码及合成回归；合成媒体测试不代表真实双设备或虚拟摄像头已验收。这些检查不替代真实 Cloudflare Tunnel、Cookie/Origin、长聊天、上传、HOME 关机恢复及浏览器摄像头的端到端验收。
+
+前后端源码与数据库必须按匹配版本交付。后端人员分类合同或 `0004` 已合入，不代表前端分类 UI 已合入、HOME 已迁移或公网功能已上线；单独的 PR、CI、候选与生产验收应分别记录。本 README 不声明 V1.1 全部需求完成。
 
 导出基线来自原项目 `frontend/`，保留原锁文件与依赖版本；原训练平台仓库及其未提交改动仍单独保留。前端离线改动 7 个源码文件加测试的 SHA256 聚合基线为 `b5c0909f53fa6765288ca2e76abe55e4dcbc24db09220a9d702f1268734fd8ac`。
 
