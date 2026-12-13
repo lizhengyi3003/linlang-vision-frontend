@@ -1,8 +1,8 @@
 import {createHash, randomUUID} from 'node:crypto';
-import {readFile, readdir, appendFile, writeFile} from 'node:fs/promises';
+import {readFile, readdir, appendFile} from 'node:fs/promises';
 import {dirname, join, extname, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {isCurrentMain, verifyPublicRelease} from './release-safety.mjs';
+import {isCurrentMain, verifyPublicRelease, verifyServerRenderedRelease} from './release-safety.mjs';
 import {validateCandidate, sameBaseline} from './candidate.mjs';
 import {distTreeHash} from './artifact-files.mjs';
 import {safeOriginalError,safeBrowserDiagnostic} from './browser-release.mjs';
@@ -23,7 +23,9 @@ class PublishFailure extends Error {
 }
 function failure(code, report) { return new PublishFailure(code, report); }
 const publicCodes=new Set(('UNCLASSIFIED BASELINE_CHANGED_BEFORE_PUBLISH BASELINE_CHANGED_DURING_BROWSER_PREFLIGHT '+
-  'BROWSER_PREFLIGHT_FAILED BROWSER_PROMOTION_REQUIRED CANDIDATE_NATIVE_CONFIGURATION_CHANGED CANDIDATE_OUTPUT_REQUIRED CLI_PREPARE_ONLY '+
+  'BROWSER_PREFLIGHT_FAILED BROWSER_PROMOTION_REQUIRED CANDIDATE_NATIVE_CONFIGURATION_CHANGED INVALID_PUBLISH_CONTEXT '+
+  'PUBLIC_ROOT_FAILED PUBLIC_LOGIN_FAILED PUBLIC_STATIC_FAILED PUBLIC_STATUS_FAILED PUBLIC_HEALTH_FAILED PUBLIC_CHALLENGE '+
+  'SERVER_PROFILE_MISMATCH MAIN_MOVED_DURING_VERIFICATION CONFIGURATION_CHANGED_DURING_VERIFICATION '+
   'CLOUDFLARE_API_FAILURE CLOUDFLARE_REDIRECT CLOUDFLARE_REQUEST_FAILED CONFIGURATION_CHANGED_DURING_CONFIRMATION '+
   'INHERITANCE_SOURCE_CHANGED INHERITANCE_SOURCE_RACED INVALID_ASSET_SESSION INVALID_BINDINGS_RESPONSE INVALID_DEPLOYMENT_ACK '+
   'INVALID_LATEST_VERSION_VIEW INVALID_NATIVE_DEPLOYMENT INVALID_NATIVE_PERCENTAGE INVALID_OPERATION INVALID_PREPARATION_NUMBERS '+
@@ -104,7 +106,7 @@ export function safePublishReport(value){
     const rollbackStatus=field(rollback,'status'),rollbackStage=field(rollback,'stage'),nativeRestored=field(rollback,'native_restored');
     if(['verified','failed','not-attempted','skipped-not-owner'].includes(rollbackStatus))result.rollback.status=rollbackStatus;
     if(reportStages.has(rollbackStage))result.rollback.stage=rollbackStage;
-    for(const key of ['native_status','browser_status','native_recheck_status']){const item=field(rollback,key);
+    for(const key of ['native_status','browser_status','http_status','native_recheck_status']){const item=field(rollback,key);
       if(['restored','verified','failed','unverified','not-attempted','skipped-not-owner'].includes(item))result.rollback[key]=item;}
     if(typeof nativeRestored==='boolean')result.rollback.native_restored=nativeRestored;
     for(const key of ['deployment_id','observed_deployment_id'])copyText(result.rollback,key,rollback,uuidPattern);
@@ -114,8 +116,9 @@ export function safePublishReport(value){
     const restored=field(rollback,'restored_native');
     if(restored){result.rollback.restored_native={versions:versions(field(restored,'versions'))};
       copyText(result.rollback.restored_native,'deployment_id',restored,uuidPattern);}
-    const outcomes=field(rollback,'browser_results');
-    if(Array.isArray(outcomes))result.rollback.browser_results=ownItems(outcomes,20).flatMap(v=>{
+    const key = Array.isArray(field(rollback,'http_results')) ? 'http_results' : 'browser_results';
+    const outcomes=field(rollback,key);
+    if(Array.isArray(outcomes))result.rollback[key]=ownItems(outcomes,20).flatMap(v=>{
       const release=field(v,'release'),cause=field(v,'cause');
       return textMatches(shaPattern,release)?[{release,status:field(v,'status')==='verified'?'verified':'failed',
         ...(cause?{cause:safeCause(cause)}:{})}]:[];});
@@ -125,7 +128,8 @@ export function safePublishReport(value){
     result.public_health={};
     for(const key of ['verified','operator_confirmed','diagnostic_delivery_failed']){const item=field(health,key);if(typeof item==='boolean')result.public_health[key]=item;}
     copyText(result.public_health,'release',health,shaPattern);
-    if(field(health,'verification_method')==='visible-edge-browser')result.public_health.verification_method='visible-edge-browser';
+    const method=field(health,'verification_method');
+    if(['visible-edge-browser','server-rendered-http'].includes(method))result.public_health.verification_method=method;
   }
   const diagnosticDelivery=field(value,'diagnostic_delivery_failed');if(typeof diagnosticDelivery==='boolean')result.diagnostic_delivery_failed=diagnosticDelivery;
   return result;
@@ -174,6 +178,13 @@ function settingsFingerprint(settings,expectedRelease) {
     .sort((a,b)=>a.name<b.name?-1:a.name>b.name?1:0)};
   return createHash('sha256').update(JSON.stringify(ordered(clean))).digest('hex');
 }
+function requireServerProfile(bindings) {
+  for (const [name,text] of [['ORIGIN_APP_PROFILE','server-rendered'], ['PUBLIC_ORIGIN',publicSite],
+    ['ORIGIN_URL','https://origin-v11-vision.feichuan.ltd']]) {
+    const matches = bindings.filter(item => item.name === name);
+    if (matches.length !== 1 || matches[0].type !== 'plain_text' || matches[0].text !== text) throw failure('SERVER_PROFILE_MISMATCH');
+  }
+}
 function requireSecrets(bindings, names) {
   if (names.some(name => !bindings.some(b => b.name === name && b.type === 'secret_text'))) throw failure('SECRET_BINDING_NOT_PRESERVED');
 }
@@ -181,7 +192,7 @@ function requireSecrets(bindings, names) {
 // Dependency seams are for mock-only orchestration tests; importing this module
 // never reads credentials or performs a deployment.
 export async function publishFrontend({env = process.env, fetchImpl = fetch,
-  mainCheck = isCurrentMain, releaseCheck = verifyPublicRelease,
+  mainCheck = isCurrentMain, releaseCheck = verifyServerRenderedRelease,
   io = {readFile, readdir}, onSnapshot = async () => {}, onDiagnostic = () => {}, operation = 'publish', candidate = null} = {}) {
   let diagnosticDeliveryFailed=false;
   const diagnostic=value=>{
@@ -202,7 +213,8 @@ export async function publishFrontend({env = process.env, fetchImpl = fetch,
   if (!ghToken || /\s|[\x00-\x1f\x7f]/.test(ghToken)) throw new Error('A read-only GitHub token is required');
 
   if (!['prepare','promote','publish'].includes(operation)) throw failure('INVALID_OPERATION');
-  if (operation === 'prepare') {
+  const uploading = operation !== 'promote';
+  if (uploading) {
     const numbers=['SOURCE_DIST_ARTIFACT_ID','GITHUB_RUN_ATTEMPT','SOURCE_CI_RUN_ATTEMPT'].map(name=>field(env,name));
     if(numbers.some(value=>typeof value!=='string')||numbers.some(value=>!Number.isSafeInteger(Number(value)))) throw failure('INVALID_PREPARATION_NUMBERS');
     if(env.CONTROLLER_SHA!==release || !textMatches(/^[a-f0-9]{64}$/,env.VERIFIED_DIST_TREE_SHA256)
@@ -213,7 +225,9 @@ export async function publishFrontend({env = process.env, fetchImpl = fetch,
   }
   if (operation === 'promote') {
     candidate = validateCandidate(candidate);
-    if (candidate.release !== release || releaseCheck === verifyPublicRelease) throw failure('BROWSER_PROMOTION_REQUIRED');
+    if (candidate.release !== release || [verifyPublicRelease,verifyServerRenderedRelease].includes(releaseCheck)) {
+      throw failure('BROWSER_PROMOTION_REQUIRED');
+    }
   }
   const apiRoot = `https://api.cloudflare.com/client/v4/accounts/${account}`;
   async function api(path, {method = 'GET', body, uploadToken} = {}) {
@@ -223,7 +237,9 @@ export async function publishFrontend({env = process.env, fetchImpl = fetch,
     }
     let response;
     try {
-      response = await fetchImpl(`${apiRoot}${path}`, {method, body, headers, credentials:'omit', cache:'no-store', redirect:'error', signal:AbortSignal.timeout(120000)});
+      const timeout = operation === 'publish' && !path.includes('/assets') ? 15000 : 120000;
+      response = await fetchImpl(apiRoot + path, {method, body, headers, credentials:'omit',
+        cache:'no-store', redirect:'error', signal:AbortSignal.timeout(timeout)});
       if (response.redirected || response.status >= 300 && response.status < 400) throw failure('CLOUDFLARE_REDIRECT');
       const result = await response.json();
       if (!response.ok || result.success !== true || result.result === undefined) {
@@ -284,13 +300,14 @@ export async function publishFrontend({env = process.env, fetchImpl = fetch,
     }
   }
   let metadata, headersText, source;
-  if (operation !== 'promote') {
-  await scan(dist);
-  if (!manifest['/index.html'] || Object.keys(manifest).some(path => /^\/(api|ws|_service)(\/|$)/.test(path))) throw new Error('Invalid static namespace layout');
-  if(operation==='prepare' && distTreeHash(sourceFiles)!==env.VERIFIED_DIST_TREE_SHA256) throw failure('VERIFIED_DIST_TREE_MISMATCH');
-  metadata = JSON.parse(await io.readFile(join(here, 'metadata.json'), 'utf8'));
-  headersText = await io.readFile(join(here, '_headers'), 'utf8');
-  source = await io.readFile(join(here, 'worker.mjs'), 'utf8');
+  if (uploading) {
+    await scan(dist);
+    if (!manifest['/index.html'] || Object.keys(manifest).some(path => /^\/(api|ws|_service)(\/|$)/.test(path))) throw new Error('Invalid static namespace layout');
+    if(distTreeHash(sourceFiles)!==env.VERIFIED_DIST_TREE_SHA256) throw failure('VERIFIED_DIST_TREE_MISMATCH');
+    metadata = JSON.parse(await io.readFile(join(here, 'metadata.json'), 'utf8'));
+    if (operation === 'publish') requireServerProfile(bindingsOf(metadata.bindings));
+    headersText = await io.readFile(join(here, '_headers'), 'utf8');
+    source = await io.readFile(join(here, 'worker.mjs'), 'utf8');
   }
   if (!await currentMain()) return {status:'skipped', reason:'main-moved-before-upload', release};
 
@@ -299,7 +316,7 @@ export async function publishFrontend({env = process.env, fetchImpl = fetch,
   const previous = await currentDeployment();
   const settings = await api(`${scriptPath}/settings`);
   const settingsBindings = bindingsOf(settings?.bindings);
-  const inheritanceSource = operation==='prepare'?await latestVersion():null;
+  const inheritanceSource = uploading ? await latestVersion() : null;
   if(operation==='promote' && (await latestVersionId()!==candidate.native_guard.latest_version_id
     || settingsFingerprint(settings,release)!==candidate.native_guard.settings_sha256)) throw failure('CANDIDATE_NATIVE_CONFIGURATION_CHANGED');
   const secretNames = [...new Set(['CF_ACCESS_CLIENT_ID','CF_ACCESS_CLIENT_SECRET',
@@ -314,71 +331,83 @@ export async function publishFrontend({env = process.env, fetchImpl = fetch,
   const snapshot = {deployment_id:previous.id, strategy:previous.strategy,
     versions:previous.versions, releases:priorVersions};
   // Only native IDs, percentages and validated commit SHAs leave the function.
-  await onSnapshot({phase:'rollback-snapshot', worker, release, previous:snapshot});
+  const provenance = operation === 'publish' ? {
+    ci_run:env.SOURCE_CI_RUN_ID, ci_attempt:env.SOURCE_CI_RUN_ATTEMPT, artifact_id:env.SOURCE_DIST_ARTIFACT_ID,
+    artifact_digest:env.SOURCE_DIST_ARTIFACT_DIGEST, tree_sha256:env.VERIFIED_DIST_TREE_SHA256,
+  } : undefined;
+  await onSnapshot({phase:'rollback-snapshot', worker, release, previous:snapshot, provenance});
 
   if (operation === 'promote' && !sameBaseline(candidate.previous, snapshot)) throw failure('PREPARED_BASELINE_CHANGED');
   let version;
-  if (operation !== 'promote') {
-  const session = await api(`${scriptPath}/assets-upload-session`, {method:'POST',body:{manifest}});
-  if (!Array.isArray(session?.buckets) || !session.jwt) throw failure('INVALID_ASSET_SESSION');
-  let completion = session.buckets.length ? null : session.jwt;
-  for (const bucket of session.buckets) {
-    const form = new FormData();
-    for (const hash of bucket) {
-      const asset = assets.get(hash);
-      if (!asset) throw new Error('Unexpected requested asset hash');
-      form.append(hash, new Blob([asset.base64], {type:asset.mime}), hash);
+  if (uploading) {
+    const session = await api(`${scriptPath}/assets-upload-session`, {method:'POST',body:{manifest}});
+    if (!Array.isArray(session?.buckets) || !session.jwt) throw failure('INVALID_ASSET_SESSION');
+    let completion = session.buckets.length ? null : session.jwt;
+    for (const bucket of session.buckets) {
+      const form = new FormData();
+      for (const hash of bucket) {
+        const asset = assets.get(hash);
+        if (!asset) throw new Error('Unexpected requested asset hash');
+        form.append(hash, new Blob([asset.base64], {type:asset.mime}), hash);
+      }
+      const result = await api('/workers/assets/upload?base64=true', {method:'POST',body:form,uploadToken:session.jwt});
+      if (result.jwt) completion = result.jwt;
     }
-    const result = await api('/workers/assets/upload?base64=true', {method:'POST',body:form,uploadToken:session.jwt});
-    if (result.jwt) completion = result.jwt;
-  }
-  if (!completion) throw new Error('Assets did not return a completion token');
-  metadata.keep_bindings = ['secret_text'];
-  metadata.assets.jwt = completion;
-  metadata.assets.config._headers = headersText + `\n/*\n  X-Class-Release: ${release}\n`;
-  metadata.bindings = metadata.bindings.filter(binding => binding.name !== 'FRONTEND_RELEASE');
-  metadata.bindings.push({type:'plain_text',name:'FRONTEND_RELEASE',text:release});
-  const form = new FormData();
-  form.append('metadata',new Blob([JSON.stringify(metadata)],{type:'application/json'}));
-  form.append('worker.mjs',new Blob([source],{type:'application/javascript+module'}),'worker.mjs');
-  // Uploading a version does not change traffic. Never use PUT script here.
-  if(operation==='prepare' && await latestVersionId()!==inheritanceSource.id) throw failure('INHERITANCE_SOURCE_CHANGED');
-  const uploaded = await api(`${scriptPath}/versions`, {method:'POST', body:form});
-  if (!textMatches(uuidPattern,uploaded?.id)) throw failure('INVALID_UPLOADED_VERSION');
-  version = await versionInfo(uploaded.id);
-  if(operation==='prepare' && version.number!==inheritanceSource.number+1) throw failure('INHERITANCE_SOURCE_RACED');
+    if (!completion) throw new Error('Assets did not return a completion token');
+    metadata.keep_bindings = ['secret_text'];
+    metadata.assets.jwt = completion;
+    metadata.assets.config._headers = headersText + `\n/*\n  X-Class-Release: ${release}\n`;
+    metadata.bindings = metadata.bindings.filter(binding => binding.name !== 'FRONTEND_RELEASE');
+    metadata.bindings.push({type:'plain_text',name:'FRONTEND_RELEASE',text:release});
+    const form = new FormData();
+    form.append('metadata',new Blob([JSON.stringify(metadata)],{type:'application/json'}));
+    form.append('worker.mjs',new Blob([source],{type:'application/javascript+module'}),'worker.mjs');
+    // Uploading a version does not change traffic. Never use PUT script here.
+    if(await latestVersionId()!==inheritanceSource.id) throw failure('INHERITANCE_SOURCE_CHANGED');
+    const uploaded = await api(`${scriptPath}/versions`, {method:'POST', body:form});
+    if (!textMatches(uuidPattern,uploaded?.id)) throw failure('INVALID_UPLOADED_VERSION');
+    version = await versionInfo(uploaded.id);
+    if(version.number!==inheritanceSource.number+1) throw failure('INHERITANCE_SOURCE_RACED');
   } else {
     version = await versionInfo(candidate.version_id);
   }
   requireSecrets(version.bindings, secretNames);
   if (version.release !== release) throw failure('UPLOADED_RELEASE_MISMATCH');
-  if (!await currentMain()) return {status:'skipped', reason:'main-moved-before-deploy', release, version_id:version.version_id};
-  const latestBeforePublish = await currentDeployment();
-  if (latestBeforePublish.id !== previous.id || !sameVersions(latestBeforePublish.versions, previous.versions)) throw failure('BASELINE_CHANGED_BEFORE_PUBLISH');
+  if (operation === 'publish') requireServerProfile(version.bindings);
 
   const stats = operation === 'promote' ? candidate.stats : {
     assets:Object.keys(manifest).length,
     static_bytes:Object.values(manifest).reduce((sum,value)=>sum+value.size,0),
   };
-  if(operation==='prepare' && await latestVersionId()!==version.version_id) throw failure('PREPARATION_SUPERSEDED');
-  const nativeGuard = operation==='prepare'?{latest_version_id:version.version_id,inheritance_source_version_id:inheritanceSource.id,
-    settings_sha256:settingsFingerprint(await api(`${scriptPath}/settings`),release)}:null;
+  if(uploading && await latestVersionId()!==version.version_id) throw failure('PREPARATION_SUPERSEDED');
+  const guard = uploading ? {latest_version_id:version.version_id,inheritance_source_version_id:inheritanceSource.id,
+    settings_sha256:settingsFingerprint(await api(`${scriptPath}/settings`),release)} : candidate.native_guard;
+  if (!await currentMain()) return {status:'skipped', reason:'main-moved-before-deploy', release, version_id:version.version_id};
+  async function requireBaseline(code = 'BASELINE_CHANGED_BEFORE_PUBLISH') {
+    const active = await currentDeployment();
+    if (active.id !== previous.id || !sameVersions(active.versions, previous.versions)) throw failure(code);
+  }
+  async function guardMatches() {
+    return await latestVersionId() === guard.latest_version_id
+      && settingsFingerprint(await api(scriptPath + '/settings'), release) === guard.settings_sha256;
+  }
+  if (operation !== 'publish') await requireBaseline();
+
   if (operation === 'prepare') return validateCandidate({
     schema:1, status:'prepared-awaiting-browser', repository, repository_id:1485550298,
     worker, release, version_id:version.version_id, prepared_at:new Date().toISOString(),
     preparation:{run_id:env.GITHUB_RUN_ID,run_attempt:Number(env.GITHUB_RUN_ATTEMPT),workflow_id:442817106,controller_sha:env.CONTROLLER_SHA},
     source_ci:{run_id:env.SOURCE_CI_RUN_ID,run_attempt:Number(env.SOURCE_CI_RUN_ATTEMPT),workflow_id:442817104},
     source_dist:{artifact_id:Number(env.SOURCE_DIST_ARTIFACT_ID),artifact_digest:env.SOURCE_DIST_ARTIFACT_DIGEST,tree_sha256:env.VERIFIED_DIST_TREE_SHA256},
-    native_guard:nativeGuard,
+    native_guard:guard,
     stats, previous:snapshot,
   });
   if(operation === 'promote') {
     const preflight=await releaseCheck({origin:publicSite,sha:priorVersions[0].release,purpose:'preflight'});
     if(preflight?.verified!==true || preflight.release!==priorVersions[0].release) throw failure('BROWSER_PREFLIGHT_FAILED');
     if(!await currentMain()) return {status:'skipped',reason:'main-moved-after-browser-preflight',release};
-    if(await latestVersionId()!==candidate.version_id || settingsFingerprint(await api(`${scriptPath}/settings`),release)!==candidate.native_guard.settings_sha256) throw failure('CANDIDATE_NATIVE_CONFIGURATION_CHANGED');
-    const fresh=await currentDeployment();
-    if(fresh.id!==previous.id || !sameVersions(fresh.versions,previous.versions)) throw failure('BASELINE_CHANGED_DURING_BROWSER_PREFLIGHT');
+    if (!await guardMatches()) throw failure('CANDIDATE_NATIVE_CONFIGURATION_CHANGED');
+    await requireBaseline('BASELINE_CHANGED_DURING_BROWSER_PREFLIGHT');
   }
   const versions = [{version_id:version.version_id, percentage:100}];
   const marker = `class-release:${release}:${randomUUID()}`;
@@ -390,12 +419,15 @@ export async function publishFrontend({env = process.env, fetchImpl = fetch,
     && current.annotations['workers/message'] === marker
     && (!ownDeploymentId || current.id === ownDeploymentId);
 
+  // Keep the legacy local controller's receipt schema separate from CI's HTTP checks.
+  const publicStatus = operation === 'publish' ? 'http_status' : 'browser_status';
+  const publicResults = operation === 'publish' ? 'http_results' : 'browser_results';
   async function recover() {
-    if (!publishAttempted) return {status:'not-attempted',native_status:'not-attempted',browser_status:'not-attempted'};
-    let stage = 'ownership', restoredNative=null,browserResults=[],browserStatus='not-attempted',nativeRecheckStatus='not-attempted';
+    if (!publishAttempted) return {status:'not-attempted',native_status:'not-attempted',[publicStatus]:'not-attempted'};
+    let stage = 'ownership', restoredNative=null,healthResults=[],healthStatus='not-attempted',nativeRecheckStatus='not-attempted';
     try {
       const current = await currentDeployment();
-      if (!owns(current)) return {status:'skipped-not-owner',observed_deployment_id:current.id,native_status:'skipped-not-owner',browser_status:'not-attempted'};
+      if (!owns(current)) return {status:'skipped-not-owner',observed_deployment_id:current.id,native_status:'skipped-not-owner',[publicStatus]:'not-attempted'};
       // A timed-out publish acknowledgement may still have changed traffic.
       // Reconciliation requires our unique uploaded version AND marker.
       ownDeploymentId ??= current.id;
@@ -431,10 +463,10 @@ export async function publishFrontend({env = process.env, fetchImpl = fetch,
           if (result?.verified !== true || result.release !== sha) throw failure('RESTORED_HEALTH_FAILED');
           return result;
         }));
-      browserResults=health.map((result,index)=>({release:previousReleases[index],
+      healthResults=health.map((result,index)=>({release:previousReleases[index],
         status:result.status==='fulfilled'?'verified':'failed',
         ...(result.status==='rejected'?{cause:safeCause(result.reason)}:{})}));
-      browserStatus=health.every(result=>result.status==='fulfilled')?'verified':'failed';
+      healthStatus=health.every(result=>result.status==='fulfilled')?'verified':'failed';
       if (health.some(result => result.status !== 'fulfilled')) throw failure('RESTORED_HEALTH_FAILED');
       stage = 'recheck-native';
       nativeRecheckStatus='failed';
@@ -442,15 +474,20 @@ export async function publishFrontend({env = process.env, fetchImpl = fetch,
       if (active.id !== restoredId || !sameVersions(active.versions, previous.versions)) throw failure('RESTORE_SUPERSEDED');
       nativeRecheckStatus='verified';
       return {status:'verified', deployment_id:restoredId, versions:previous.versions, releases:priorVersions,
-        native_status:'restored',browser_status:browserStatus,native_recheck_status:nativeRecheckStatus,browser_results:browserResults};
+        native_status:'restored',[publicStatus]:healthStatus,native_recheck_status:nativeRecheckStatus,[publicResults]:healthResults};
     } catch (error) {
       return {status:'failed', stage, cause:safeCause(error),native_restored:restoredNative!==null,restored_native:restoredNative,
-        native_status:restoredNative?'restored':'unverified',browser_status:browserStatus,native_recheck_status:nativeRecheckStatus,browser_results:browserResults};
+        native_status:restoredNative?'restored':'unverified',[publicStatus]:healthStatus,native_recheck_status:nativeRecheckStatus,[publicResults]:healthResults};
     }
   }
   let publishStage = 'create-native';
   try {
     await onSnapshot({phase:'activation-attempt', ...report, marker});
+    // The intent journal itself may have yielded to another publisher.
+    if (operation === 'publish') {
+      if (!await guardMatches()) throw failure('CANDIDATE_NATIVE_CONFIGURATION_CHANGED');
+      await requireBaseline();
+    }
     publishAttempted = true;
     const acknowledgement = await api(`${scriptPath}/deployments`, {method:'POST',body:{
       strategy:'percentage', versions, annotations:{'workers/message':marker},
@@ -464,8 +501,9 @@ export async function publishFrontend({env = process.env, fetchImpl = fetch,
     publishStage = 'verify-public-release';
     const health = await releaseCheck({origin:publicSite, sha:release, fetchImpl, purpose:'promotion'});
     if (health?.verified !== true || health.release !== release) throw failure('PUBLIC_RELEASE_NOT_VERIFIED');
-    if (operation === 'promote' && !await currentMain()) throw failure('MAIN_MOVED_DURING_CONFIRMATION');
-    if(operation==='promote' && (await latestVersionId()!==candidate.version_id || settingsFingerprint(await api(`${scriptPath}/settings`),release)!==candidate.native_guard.settings_sha256)) throw failure('CONFIGURATION_CHANGED_DURING_CONFIRMATION');
+    if (!await currentMain()) throw failure(operation === 'promote' ? 'MAIN_MOVED_DURING_CONFIRMATION' : 'MAIN_MOVED_DURING_VERIFICATION');
+    if (!await guardMatches()) throw failure(operation === 'promote'
+      ? 'CONFIGURATION_CHANGED_DURING_CONFIRMATION' : 'CONFIGURATION_CHANGED_DURING_VERIFICATION');
     publishStage = 'recheck-active-native';
     active = await currentDeployment();
     if (!owns(active)) throw failure('PUBLISH_SUPERSEDED');
@@ -481,27 +519,27 @@ export async function publishFrontend({env = process.env, fetchImpl = fetch,
   }
 }
 
+// The only hosted write entry point. No local candidate files or approvals.
+export async function publishFromWorkflow({env = process.env, ...options} = {}) {
+  if (env.RELEASE_OPERATION !== 'publish' || env.GITHUB_ACTIONS !== 'true'
+    || env.GITHUB_EVENT_NAME !== 'workflow_run' || env.GITHUB_REF !== 'refs/heads/main'
+    || env.GITHUB_REPOSITORY_ID !== '1485550298' || env.GITHUB_SHA !== env.RELEASE_SHA) {
+    throw failure('INVALID_PUBLISH_CONTEXT');
+  }
+  return publishFrontend({...options, env, operation:'publish'});
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const record = async value => {
     console.log(JSON.stringify(value));
     if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY,
-      `\n\`\`\`json\n${JSON.stringify(value,null,2)}\n\`\`\`\n`);
+      '\n~~~json\n' + JSON.stringify(value,null,2) + '\n~~~\n').catch(() => console.warn('Step summary unavailable'));
   };
   try {
-    // CI may upload candidates only. Native traffic activation belongs to the
-    // explicit local browser controller, never an implicit HTTP fallback.
-    if (process.env.RELEASE_OPERATION !== 'prepare') throw failure('CLI_PREPARE_ONLY');
-    if (!process.env.CANDIDATE_OUTPUT) throw failure('CANDIDATE_OUTPUT_REQUIRED');
-    const result = await publishFrontend({operation:'prepare',onSnapshot:record});
-    if (result.status === 'prepared-awaiting-browser') {
-      await writeFile(process.env.CANDIDATE_OUTPUT,JSON.stringify(result,null,2)+'\n',{mode:0o600,flag:'wx'});
-    }
-    if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT,`status=${result.status}\n`);
+    const result = await publishFromWorkflow({onSnapshot:record});
     await record(result);
-  }
-  catch (error) {
-    console.error(error.message);
-    if (error.report) await record(error.report).catch(() => {});
+  } catch (error) {
+    await record({status:'failed', error:safeCause(error), ...(error.report && {report:safePublishReport(error.report)})});
     process.exitCode = 1;
   }
 }
