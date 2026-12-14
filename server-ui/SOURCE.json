@@ -21,20 +21,21 @@
   "files": [
     {
       "mode": "100644",
-      "blob": "dc52eab0de04c5d989827fd43914151efd42bc78",
+      "blob": "f5d3e558928c80fa5c1c25ffa598148c99f81af8",
       "sourcePath": "app/static/css/base.css",
       "targetPath": "server-ui/static/css/base.css",
       "sourceRepository": "lizhengyi3003/linlang-vision-backend",
-      "sourceCommit": "867f8e1ba6470fd79ff5e2ab176c2fb8cbbcabea",
-      "bytes": 5570,
-      "sha256": "33840b28a37125e8f58b314e113f13ad3a4b754ecbc7f1a6122bd681a8de29c2",
+      "sourceCommit": "cb9059833b464e5280968bbe1b0d5a7d551198fb",
+      "bytes": 22744,
+      "sha256": "9c99e0f72f21d0e4b8037d29a259915016a64c61d196b56a86e4960414c3a89a",
       "initialTrainingSource": {
         "repository": "training",
         "commit": "e7fc07cc7795b5464ea2d43d340ee2a50d637899",
         "blob": "dc52eab0de04c5d989827fd43914151efd42bc78",
         "bytes": 5570,
         "sha256": "33840b28a37125e8f58b314e113f13ad3a4b754ecbc7f1a6122bd681a8de29c2"
-      }
+      },
+      "sourceTree": "2c5926ecc0f4ad2e6eaa98aa3ceb044d2fedfd31"
     },
     {
       "mode": "100644",
@@ -293,23 +294,67 @@
     },
     {
       "mode": "100644",
-      "blob": "f74f8c483337012e6bfa73ddae95690d497753e1",
+      "blob": "f7e31d5040543910b9473e3d038ccf4d2d173284",
       "sourcePath": "app/templates/login.html",
       "targetPath": "server-ui/templates/login.html",
       "sourceRepository": "lizhengyi3003/linlang-vision-backend",
-      "sourceCommit": "867f8e1ba6470fd79ff5e2ab176c2fb8cbbcabea",
-      "bytes": 2658,
-      "sha256": "5daa0eb1ec8f3129a6abfb9ba33c83c255f4da49e1c4eb2abc4a98cda1e837cb",
+      "sourceCommit": "cb9059833b464e5280968bbe1b0d5a7d551198fb",
+      "bytes": 3654,
+      "sha256": "7e9a330386e93aae00833afcec7bef64d5231c310a0f2dbf8cff4c0839e7128d",
       "initialTrainingSource": {
         "repository": "training",
         "commit": "e7fc07cc7795b5464ea2d43d340ee2a50d637899",
         "blob": "78920917813936abd6037742067c05fc5a69cacc",
         "bytes": 2668,
         "sha256": "d99312653b1245a3b548c02103c11dc3aeb65241684ba2f979065010a9c2de40"
-      }
+      },
+      "sourceTree": "2c5926ecc0f4ad2e6eaa98aa3ceb044d2fedfd31"
     }
   ],
   "finalBackendSource": {
+    "repository": "lizhengyi3003/linlang-vision-backend",
+    "commit": "cb9059833b464e5280968bbe1b0d5a7d551198fb",
+    "tree": "2c5926ecc0f4ad2e6eaa98aa3ceb044d2fedfd31",
+    "parents": [
+      "e496751350139a5f460d1b19b97db774635bd311"
+    ],
+    "branch": "feat/linlang-workbench-20261214",
+    "sourceKind": "local-feature",
+    "baseCommit": "e496751350139a5f460d1b19b97db774635bd311",
+    "hostedCi": null,
+    "hostedCiStatus": "not-run-for-this-local-feature-commit"
+  },
+  "checks": {
+    "finalSourceCommit": "cb9059833b464e5280968bbe1b0d5a7d551198fb",
+    "finalMirrorBlobMatches": 17,
+    "finalChangedFilesMirrored": 13,
+    "provenanceUpdatedToFinalBackendMain": false,
+    "provenanceParentCorrected": true,
+    "pendingWorkingTreeChanges": 0,
+    "finalSourceTree": "2c5926ecc0f4ad2e6eaa98aa3ceb044d2fedfd31",
+    "provenanceUpdatedToCommittedFeatureSource": true
+  },
+  "initialTrainingSource": {
+    "commit": "e7fc07cc7795b5464ea2d43d340ee2a50d637899",
+    "paths": {
+      "app/static/": "server-ui/static/",
+      "app/templates/": "server-ui/templates/"
+    }
+  },
+  "workingTreeProvenance": {
+    "repository": "lizhengyi3003/linlang-vision-backend",
+    "baseCommit": "e496751350139a5f460d1b19b97db774635bd311",
+    "sourceCommit": "cb9059833b464e5280968bbe1b0d5a7d551198fb",
+    "sourceTree": "2c5926ecc0f4ad2e6eaa98aa3ceb044d2fedfd31",
+    "status": "committed-local-feature",
+    "sourcePaths": [
+      "app/static/css/base.css",
+      "app/templates/login.html"
+    ],
+    "commit": "cb9059833b464e5280968bbe1b0d5a7d551198fb",
+    "note": "The two previously uncommitted source files are now committed locally. This feature commit has no hosted CI or production deployment evidence."
+  },
+  "historicalBackendMain": {
     "repository": "lizhengyi3003/linlang-vision-backend",
     "commit": "867f8e1ba6470fd79ff5e2ab176c2fb8cbbcabea",
     "tree": "7e90a768628f4f7141c23aeb95ee7f382dfedf6d",
@@ -327,20 +372,8 @@
       "6563af916f166f524cdb518df772b14a202dc352",
       "1504cf8200378dbebcd2f8f5d3d668cfec999148"
     ],
-    "featureParent": "6022853df22ade299ecaf8b94977db56aa04f3b6"
-  },
-  "checks": {
-    "finalSourceCommit": "867f8e1ba6470fd79ff5e2ab176c2fb8cbbcabea",
-    "finalMirrorBlobMatches": 17,
-    "finalChangedFilesMirrored": 13,
-    "provenanceUpdatedToFinalBackendMain": true,
-    "provenanceParentCorrected": true
-  },
-  "initialTrainingSource": {
-    "commit": "e7fc07cc7795b5464ea2d43d340ee2a50d637899",
-    "paths": {
-      "app/static/": "server-ui/static/",
-      "app/templates/": "server-ui/templates/"
-    }
+    "featureParent": "6022853df22ade299ecaf8b94977db56aa04f3b6",
+    "sourceKind": "historical-main",
+    "retainedBecause": "Hosted CI and artifact evidence belongs to backend main 867f8e1, not to the local feature commit below."
   }
 }
