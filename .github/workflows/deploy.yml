@@ -5,25 +5,22 @@ on:
     workflows: [Frontend CI]
     types: [completed]
     branches: [main]
-  workflow_dispatch:
-    inputs:
-      run_id:
-        description: Successful Frontend CI run ID on main
-        required: true
-        type: string
 
 permissions:
   contents: read
   actions: read
 
-concurrency:
-  group: linlang-vision-cloudflare-production
-  cancel-in-progress: false
-
 jobs:
-  prepare:
-    name: Prepare inactive candidate (no traffic switch)
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+  deploy:
+    name: Deploy and verify server-rendered Worker
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.id == github.event.repository.id
+    concurrency:
+      group: linlang-vision-cloudflare-production
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -31,9 +28,10 @@ jobs:
         id: source
         env:
           GH_TOKEN: ${{ github.token }}
-          INPUT_RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
+          INPUT_RUN_ID: ${{ github.event.workflow_run.id }}
+          INPUT_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          INPUT_SHA: ${{ github.event.workflow_run.head_sha }}
           EXPECTED_REPOSITORY: lizhengyi3003/linlang-vision-frontend
-          CURRENT_REPOSITORY: ${{ github.repository }}
           EXPECTED_REPOSITORY_ID: '1485550298'
           CONTROLLER_SHA: ${{ github.workflow_sha }}
         run: |
@@ -45,10 +43,14 @@ jobs:
           const fs = require('node:fs');
           const run = JSON.parse(fs.readFileSync(`${process.env.RUNNER_TEMP}/frontend-source-run.json`, 'utf8'));
           const tip = JSON.parse(fs.readFileSync(`${process.env.RUNNER_TEMP}/frontend-source-main.json`, 'utf8'));
-          if (process.env.CURRENT_REPOSITORY !== process.env.EXPECTED_REPOSITORY
+          if (process.env.GITHUB_REPOSITORY !== process.env.EXPECTED_REPOSITORY
+            || process.env.GITHUB_REPOSITORY_ID !== process.env.EXPECTED_REPOSITORY_ID
+            || String(run.repository?.id) !== process.env.EXPECTED_REPOSITORY_ID
+            || String(run.id) !== process.env.INPUT_RUN_ID || String(run.run_attempt) !== process.env.INPUT_ATTEMPT
+            || run.head_sha !== process.env.INPUT_SHA || run.head_sha !== process.env.GITHUB_SHA
             || run.conclusion !== 'success' || run.status !== 'completed' || run.head_branch !== 'main'
             || run.workflow_id !== 442817104 || run.head_sha !== process.env.CONTROLLER_SHA
-            || !['push', 'workflow_dispatch'].includes(run.event)
+            || run.event !== 'push'
             || String(run.head_repository?.id) !== process.env.EXPECTED_REPOSITORY_ID
             || run.repository?.full_name !== process.env.EXPECTED_REPOSITORY
             || run.path?.split('@')[0] !== '.github/workflows/ci.yml'
@@ -64,8 +66,6 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 24.19.0
-      - name: Test native publisher and release safety
-        run: node --test cloudflare/*.test.mjs
       - name: Download and verify exact source dist archive
         id: dist
         env:
@@ -74,8 +74,7 @@ jobs:
           SOURCE_CI_RUN_ATTEMPT: ${{ steps.source.outputs.run_attempt }}
           RELEASE_SHA: ${{ steps.source.outputs.sha }}
         run: node cloudflare/stamp-build.mjs verify
-      - name: Upload native version without deploying
-        id: candidate
+      - name: Upload, activate and verify vision.feichuan.ltd
         env:
           GH_TOKEN: ${{ github.token }}
           PUBLIC_SITE_URL: ${{ vars.PUBLIC_SITE_URL }}
@@ -83,26 +82,11 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_WORKER_NAME: ${{ vars.CLOUDFLARE_WORKER_NAME }}
           RELEASE_SHA: ${{ steps.source.outputs.sha }}
-          RELEASE_OPERATION: prepare
+          RELEASE_OPERATION: publish
           CONTROLLER_SHA: ${{ github.workflow_sha }}
           VERIFIED_DIST_TREE_SHA256: ${{ steps.dist.outputs.tree_sha256 }}
           SOURCE_DIST_ARTIFACT_ID: ${{ steps.dist.outputs.artifact_id }}
           SOURCE_DIST_ARTIFACT_DIGEST: ${{ steps.dist.outputs.artifact_digest }}
           SOURCE_CI_RUN_ID: ${{ steps.source.outputs.run_id }}
           SOURCE_CI_RUN_ATTEMPT: ${{ steps.source.outputs.run_attempt }}
-          CANDIDATE_OUTPUT: ${{ runner.temp }}/candidate.json
-        run: |
-          node cloudflare/publish.mjs
-      - name: Save candidate for explicit local browser promotion
-        if: steps.candidate.outputs.status == 'prepared-awaiting-browser'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: frontend-candidate-${{ steps.source.outputs.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/candidate.json
-          if-no-files-found: error
-          retention-days: 7
-      - name: Explain release state
-        run: |
-          echo 'Candidate preparation never changes production traffic.' >> "$GITHUB_STEP_SUMMARY"
-          echo 'A green preparation job is not a verified production release.' >> "$GITHUB_STEP_SUMMARY"
-          echo 'Use the trusted local browser controller with this run ID after review.' >> "$GITHUB_STEP_SUMMARY"
+        run: node cloudflare/publish.mjs

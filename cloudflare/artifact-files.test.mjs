@@ -65,7 +65,7 @@ test('verified source artifacts retain exact run attempt and extract only a comp
 test('failed digest, old attempt stamp, old workflow and missing provenance never produce a dist',async t=>{
   const base=await mkdtemp(join(tmpdir(),'class-release-reject-'));t.after(()=>rm(base,{recursive:true,force:true}));
   for(const [index,options] of [{badDigest:true},{oldStamp:true},{missingStamp:true},{run:{workflow_id:7}},
-    {run:{event:'pull_request'}},{run:{run_attempt:3}}].entries()){
+    {run:{event:'pull_request'}},{run:{event:'workflow_dispatch'}},{run:{run_attempt:3}}].entries()){
     const target=join(base,'case-'+index);await assert.rejects(fixture(options).run(target));await assert.rejects(access(target));
   }
 });

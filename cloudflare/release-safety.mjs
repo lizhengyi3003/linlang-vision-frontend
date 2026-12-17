@@ -20,11 +20,17 @@ function requireFetch(fetchImpl) {
 function cancelBody(response) {
   try { Promise.resolve(response?.body?.cancel()).catch(() => {}); } catch { /* A reader may own the stream. */ }
 }
-function checkResponse(response, expectedUrl) {
+function checkResponse(response, expectedUrl, allowLoginRedirect = false) {
   if (!response || !Number.isInteger(response.status) || typeof response.headers?.get !== 'function') throw new SafetyError('Invalid HTTP response');
-  if (response.redirected || (response.status >= 300 && response.status < 400)) throw new SafetyError('Redirects are not allowed');
-  if (response.url && response.url !== expectedUrl) throw new SafetyError('Unexpected response URL');
-  if (response.headers.get('cf-mitigated') === 'challenge') throw new SafetyError('Cloudflare challenge is not a healthy release');
+  if (response.redirected || (response.url && response.url !== expectedUrl)) throw new SafetyError('Unexpected response URL');
+  if (response.headers.get('cf-mitigated')?.toLowerCase() === 'challenge') {
+    throw Object.assign(new SafetyError('Cloudflare challenge is not a healthy release'), {code:'PUBLIC_CHALLENGE'});
+  }
+  if (allowLoginRedirect && [301,302,303,307,308].includes(response.status)) {
+    const location = response.headers.get('location');
+    if (location && new URL(location, expectedUrl).href === PUBLIC_ORIGIN + '/login') return;
+    throw new SafetyError('Unexpected login redirect');
+  }
   if (response.status !== 200) throw new SafetyError('Expected HTTP 200');
 }
 function mediaType(response) { return (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase(); }
@@ -64,11 +70,10 @@ async function requestWithin(fetchImpl, url, options, deadline, consume) {
   }
 }
 
-async function boundedJson(response, signal, limit) {
-  if (!isJson(response)) throw new SafetyError('Expected a JSON response');
+async function boundedText(response, signal, limit) {
   const declared = response.headers.get('content-length');
-  if (declared !== null && /^\d+$/.test(declared) && Number(declared) > limit) throw new SafetyError('JSON response exceeds size limit');
-  if (typeof response.body?.getReader !== 'function') throw new SafetyError('Missing JSON response stream');
+  if (declared !== null && /^\d+$/.test(declared) && Number(declared) > limit) throw new SafetyError('Response exceeds size limit');
+  if (typeof response.body?.getReader !== 'function') throw new SafetyError('Missing response stream');
   const reader = response.body.getReader();
   let cancelled = false;
   const cancel = () => {
@@ -85,22 +90,28 @@ async function boundedJson(response, signal, limit) {
       const {done, value} = await reader.read();
       if (signal.aborted) throw new SafetyError('Request timed out');
       if (done) break;
-      if (!(value instanceof Uint8Array)) throw new SafetyError('Invalid JSON byte stream');
+      if (!(value instanceof Uint8Array)) throw new SafetyError('Invalid byte stream');
       bytes += value.byteLength;
-      if (bytes > limit) throw new SafetyError('JSON response exceeds size limit');
+      if (bytes > limit) throw new SafetyError('Response exceeds size limit');
       chunks.push(value);
     }
     const data = new Uint8Array(bytes);
     let offset = 0;
     for (const chunk of chunks) { data.set(chunk, offset); offset += chunk.byteLength; }
-    try { return JSON.parse(new TextDecoder('utf-8', {fatal: true}).decode(data)); }
-    catch { throw new SafetyError('Invalid JSON response'); }
+    return new TextDecoder('utf-8', {fatal: true}).decode(data);
   } finally {
     signal.removeEventListener('abort', cancel);
     cancel();
     try { reader.releaseLock(); } catch { /* A timed-out read can still be pending. */ }
   }
 }
+async function boundedJson(response, signal, limit) {
+  if (!isJson(response)) throw new SafetyError('Expected a JSON response');
+  const body = await boundedText(response, signal, limit);
+  try { return JSON.parse(body); }
+  catch { throw new SafetyError('Invalid JSON response'); }
+}
+
 export function validStatus(value) {
   const record = v => v !== null && typeof v === 'object' && !Array.isArray(v);
   return record(value) && value.site === 'online'
@@ -175,4 +186,100 @@ export async function verifyPublicRelease({origin, sha, fetchImpl = fetch, timeo
     if (remaining > 0) await new Promise(resolve => setTimeout(resolve, Math.min(intervalMs, remaining)));
   }
   throw new SafetyError(`Public release verification deadline exceeded: ${lastFailure}`);
+}
+
+// These are the four resources used by server-ui/templates/base.html.
+// Never follow a redirect or use arbitrary URLs extracted from a response.
+const loginAssets = [
+  '/static/vendor/bootstrap.min.css', '/static/css/base.css',
+  '/static/vendor/bootstrap.bundle.min.js', '/static/js/base.js',
+];
+
+function checkLoginPage(html, csp) {
+  const scripts = /(?:^|;)\s*script-src\s+([^;]+)/i.exec(csp)?.[1] || '';
+  const nonce = /'nonce-([a-zA-Z0-9+/_=-]{16,128})'/.exec(scripts)?.[1];
+  if (!nonce || /'unsafe-(?:inline|eval)'/i.test(scripts)
+    || !html.includes('nonce="' + nonce + '"')
+    || !/<form\b[^>]*\bid="loginForm"/i.test(html)
+    || !/<input\b[^>]*\bid="username"/i.test(html)
+    || !/<input\b(?=[^>]*\bid="password")(?=[^>]*\btype="password")/i.test(html)
+    || !/<button\b[^>]*\btype="submit"/i.test(html)
+    || !loginAssets.every(path => html.includes((path.endsWith('.css') ? 'href' : 'src') + '="' + path + '"'))) {
+    throw new SafetyError('Invalid login page or script policy');
+  }
+}
+
+async function checkServerSite({release, fetchImpl, deadline}) {
+  // Map errors to fixed public labels. Do not log response bodies or request headers.
+  async function probe(code, fn) {
+    try { return await fn(); }
+    catch (error) {
+      if (error?.code === 'PUBLIC_CHALLENGE') throw error;
+      throw Object.assign(new SafetyError(code), {code});
+    }
+  }
+  function page(path, accept, consume) {
+    const url = PUBLIC_ORIGIN + path;
+    return requestWithin(fetchImpl, url, {headers:{Accept:accept}}, deadline, async (response, signal) => {
+      checkResponse(response, url, path === '/');
+      if (response.headers.get('x-class-release') !== release
+        || response.headers.get('x-class-app-profile') !== 'server-rendered') {
+        throw new SafetyError('Unexpected release or profile');
+      }
+      if (response.status === 200) await consume(response, signal);
+    });
+  }
+  async function login(response, signal) {
+    if (mediaType(response) !== 'text/html') throw new SafetyError('Expected HTML');
+    checkLoginPage(await boundedText(response, signal, 256 * 1024), response.headers.get('content-security-policy'));
+  }
+  await probe('PUBLIC_ROOT_FAILED', () => page('/', 'text/html', login));
+  await probe('PUBLIC_LOGIN_FAILED', () => page('/login', 'text/html', login));
+  const checks = await Promise.allSettled([
+    ...loginAssets.map(path => probe('PUBLIC_STATIC_FAILED', () => page(path, '*/*', async (response, signal) => {
+      const type = mediaType(response);
+      const valid = path.endsWith('.css') ? type === 'text/css' : /^(?:application|text)\/(?:javascript|ecmascript)$/.test(type);
+      if (!valid || !/^[^<\s]/.test((await boundedText(response, signal, 1024 * 1024)).trimStart())) {
+        throw new SafetyError('Invalid static resource');
+      }
+    }))),
+    probe('PUBLIC_STATUS_FAILED', async () => {
+      const status = await probePublicStatus({origin:PUBLIC_ORIGIN, fetchImpl, deadline});
+      if (status.home !== 'reachable' || status.api !== 'ready' || status.stale
+        || status.checked_at === null || status.age_ms === null || status.age_ms > 6000) {
+        throw new SafetyError('Service unavailable or stale');
+      }
+    }),
+    probe('PUBLIC_HEALTH_FAILED', () => {
+      const url = PUBLIC_ORIGIN + '/api/health';
+      return requestWithin(fetchImpl, url, {headers:{Accept:'application/json'}}, deadline, async (response, signal) => {
+        checkResponse(response, url);
+        const data = await boundedJson(response, signal, STATUS_LIMIT);
+        if (data?.status !== 'ok') throw new SafetyError('Backend unavailable');
+      });
+    }),
+  ]);
+  // Drain outstanding reads before another attempt or an owned rollback.
+  const failures = checks.filter(result => result.status === 'rejected');
+  if (failures.length) throw (failures.find(result => result.reason.code === 'PUBLIC_CHALLENGE') ?? failures[0]).reason;
+  return {verified:true, release, verification_method:'server-rendered-http', static_files:loginAssets.length,
+    home:'reachable', api:'ready', backend:'ok'};
+}
+
+/** Bounded propagation wait. Only anonymous public GETs can be retried. */
+export async function verifyServerRenderedRelease({origin, sha, fetchImpl = fetch, timeoutMs = 25000, intervalMs = 2500}) {
+  if (origin !== PUBLIC_ORIGIN) throw new TypeError('Public origin is not approved');
+  const release = normalizeSha(sha);
+  requireFetch(fetchImpl);
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || !Number.isFinite(intervalMs) || intervalMs <= 0) {
+    throw new TypeError('Invalid timing budget');
+  }
+  const deadline = performance.now() + timeoutMs;
+  for (let attempt = 1; ; attempt++) {
+    try { return await checkServerSite({release, fetchImpl, deadline}); }
+    catch (error) {
+      if (attempt >= 3 || error.code === 'PUBLIC_CHALLENGE' || performance.now() + intervalMs >= deadline) throw error;
+      await new Promise(resolve => setTimeout(resolve, intervalMs));
+    }
+  }
 }

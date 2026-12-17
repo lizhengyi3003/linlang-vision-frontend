@@ -3,9 +3,10 @@ import assert from 'node:assert/strict';
 import {resolve, join} from 'node:path';
 import {readFileSync} from 'node:fs';
 import {runInNewContext} from 'node:vm';
-import {publishFrontend,safeCause,safePublishReport} from './publish.mjs';
+import {publishFrontend,publishFromWorkflow,safeCause,safePublishReport} from './publish.mjs';
 import {promoteLocal,promotionResultFor} from './promote.mjs';
 import {distTreeHash} from './artifact-files.mjs';
+import {verifyPublicRelease} from './release-safety.mjs';
 
 const realFetch = globalThis.fetch;
 globalThis.fetch = () => { throw new Error('Real network disabled in publisher tests'); };
@@ -16,20 +17,22 @@ const ids = {old:'11111111-1111-4111-8111-111111111111', old2:'22222222-2222-422
   before:'55555555-5555-4555-8555-555555555555', published:'66666666-6666-4666-8666-666666666666',
   restored:'77777777-7777-4777-8777-777777777777', intervening:'88888888-8888-4888-8888-888888888888'};
 const secretNames = ['CF_ACCESS_CLIENT_ID','CF_ACCESS_CLIENT_SECRET','EXISTING_OTHER_SECRET'];
-const bindings = release => [...secretNames.map(name => ({name,type:'secret_text'})), {type:'plain_text',name:'FRONTEND_RELEASE',text:release}];
-const assetConfig = {not_found_handling:'none',html_handling:'auto-trailing-slash',run_worker_first:['/api','/api/*','/ws','/ws/*','/_service','/_service/*']};
-const status = () => ({site:'online',home:'unreachable',api:'unavailable',models:{face:'unknown',object:'unknown'},camera:'offline',checked_at:1000,age_ms:0,stale:false});
+const metadata = JSON.parse(readFileSync(new URL('./metadata.json',import.meta.url),'utf8'));
+const bindings = release => [...metadata.bindings, ...secretNames.map(name => ({name,type:'secret_text'})), {type:'plain_text',name:'FRONTEND_RELEASE',text:release}];
+const assetConfig = metadata.assets.config;
+const status = () => ({site:'online',home:'reachable',api:'ready',models:{face:'unknown',object:'unknown'},camera:'offline',checked_at:1000,age_ms:0,stale:false});
 const response = result => Response.json({success:true,result});
 function fixture(options = {}) {
   const env = {CLOUDFLARE_API_TOKEN:'fake-cf-token',CLOUDFLARE_ACCOUNT_ID:'d'.repeat(32),CLOUDFLARE_WORKER_NAME:'class-vision-edge',
     GH_TOKEN:'fake-readonly-gh-token',GITHUB_REPOSITORY:'lizhengyi3003/linlang-vision-frontend',RELEASE_SHA:sha,
-    CONTROLLER_SHA:sha,SOURCE_DIST_ARTIFACT_ID:'123',SOURCE_DIST_ARTIFACT_DIGEST:'sha256:'+'e'.repeat(64),
+    GITHUB_ACTIONS:'true',GITHUB_REPOSITORY_ID:'1485550298',GITHUB_EVENT_NAME:'workflow_run',
+    GITHUB_REF:'refs/heads/main',GITHUB_SHA:sha,RELEASE_OPERATION:'publish',CONTROLLER_SHA:sha,SOURCE_DIST_ARTIFACT_ID:'123',SOURCE_DIST_ARTIFACT_DIGEST:'sha256:'+'e'.repeat(64),
     GITHUB_RUN_ID:'42',GITHUB_RUN_ATTEMPT:'1',SOURCE_CI_RUN_ID:'41',SOURCE_CI_RUN_ATTEMPT:'1',
     PUBLIC_SITE_URL:'https://vision.feichuan.ltd',ASSETS_DIRECTORY:resolve('fixture-assets'),...options.env};
   const previousVersions = options.split ? [{version_id:ids.old,percentage:85},{version_id:ids.old2,percentage:15}] : [{version_id:ids.old,percentage:100}];
   const before = {id:ids.before,strategy:'percentage',versions:previousVersions,annotations:{}};
   const other = {id:ids.intervening,strategy:'percentage',versions:[{version_id:ids.other,percentage:100}],annotations:{'workers/message':'another publisher'}};
-  const state = {active:structuredClone(before),events:[],snapshots:[],deploymentPosts:[],health:[],mainChecks:0,uploaded:false,assetUploads:0,cfCalls:0,latest:ids.old};
+  const state = {active:structuredClone(before),events:[],snapshots:[],deploymentPosts:[],health:[],requests:[],mainChecks:0,uploaded:false,assetUploads:0,cfCalls:0,latest:ids.old};
   const root = env.ASSETS_DIRECTORY;
   const files = new Map([[join(root,'index.html'),Buffer.from('<html>fixture</html>')],[join(root,'assets','fixture.js'),Buffer.from('fixture')]]);
   env.VERIFIED_DIST_TREE_SHA256 ||= distTreeHash([...files].map(([path,bytes])=>({path:path.slice(root.length+1).replaceAll('\\','/'),bytes})));
@@ -42,7 +45,7 @@ function fixture(options = {}) {
     },
     async readFile(file) {
       if (files.has(file)) return files.get(file);
-      if (file.endsWith('metadata.json')) return JSON.stringify({main_module:'worker.mjs',bindings:[{type:'plain_text',name:'PUBLIC_ORIGIN',text:env.PUBLIC_SITE_URL}],assets:{config:structuredClone(assetConfig)}});
+      if (file.endsWith('metadata.json')) return JSON.stringify({main_module:'worker.mjs',bindings:metadata.bindings,assets:{config:structuredClone(assetConfig)}});
       if (file.endsWith('_headers')) return "/*\n  Content-Security-Policy: default-src 'self'\n";
       if (file.endsWith('worker.mjs')) return 'export default {fetch(){return new Response()}}';
       throw new Error('Unexpected fixture file');
@@ -80,7 +83,25 @@ function fixture(options = {}) {
     if (target.origin === env.PUBLIC_SITE_URL) {
       assert.equal(method,'GET'); assert.equal(init.credentials,'omit');
       assert.equal(new Headers(init.headers).has('authorization'),false); assert.equal(new Headers(init.headers).has('cookie'),false);
-      return target.pathname === '/_service/status' ? Response.json(status()) : new Response('<html>release</html>',{headers:{'Content-Type':'text/html','X-Class-Release':sha,'Content-Security-Policy':"default-src 'self'"}});
+      assert.equal(init.redirect,'manual');
+      state.requests.push(target.pathname);
+      const release = state.active.versions[0].version_id === ids.next ? sha : oldSha;
+      const headers = {'X-Class-Release':release,'X-Class-App-Profile':'server-rendered'};
+      if (target.pathname === '/_service/status') return Response.json(status());
+      if (target.pathname === '/api/health') {
+        if (options.challenge && release === sha) return new Response('challenge',{headers:{'cf-mitigated':'challenge'}});
+        return Response.json({status:'ok',private:'synthetic-private'});
+      }
+      if (target.pathname === '/') return new Response(null,{status:302,headers:{...headers,location:'/login'}});
+      if (target.pathname === '/login') {
+        const login=readFileSync(new URL('../server-ui/templates/login.html',import.meta.url),'utf8');
+        const base=readFileSync(new URL('../server-ui/templates/base.html',import.meta.url),'utf8');
+        const page=(base + login).replaceAll('{{ csp_nonce }}','0123456789abcdef');
+        return new Response(page,{headers:{...headers,'Content-Type':'text/html',
+          'Content-Security-Policy':"default-src 'self'; script-src 'self' 'nonce-0123456789abcdef'"}});
+      }
+      assert.ok(target.pathname.startsWith('/static/'));
+      return new Response('fixture',{headers:{...headers,'Content-Type':target.pathname.endsWith('.js')?'text/javascript':'text/css'}});
     }
     assert.equal(target.origin,'https://api.cloudflare.com'); assert.equal(init.redirect,'error'); assert.equal(init.credentials,'omit');
     const uploadBucket = target.pathname.endsWith('/workers/assets/upload');
@@ -107,6 +128,7 @@ function fixture(options = {}) {
       const id = p.split('/').at(-1);
       const release = id === ids.next ? sha : id === ids.old2 ? oldSha2 : oldSha;
       let values = bindings(release);
+      if (options.wrongProfile && id === ids.next) values = values.filter(b => b.name !== 'ORIGIN_APP_PROFILE');
       if (options.lostSecret && id === ids.next) values = values.filter(b => b.name !== 'EXISTING_OTHER_SECRET');
       if (options.invalidBaseline && id === ids.old) values = values.filter(b => b.name !== 'FRONTEND_RELEASE');
       if (options.badRestoredBinding && id === ids.old && state.deploymentPosts.length > 1) values = bindings(sha);
@@ -150,7 +172,7 @@ function fixture(options = {}) {
     }
     throw new Error(`Unexpected mock request ${method} ${p}`);
   };
-  const run = (extra={}) => {if(extra.operation==='promote')state.latest=options.rotatedCandidate?ids.other:extra.candidate.version_id;return publishFrontend({env,io,fetchImpl,onSnapshot:async value=>state.snapshots.push(value),
+  const run = (extra={}) => {if(extra.operation==='promote')state.latest=options.rotatedCandidate?ids.other:extra.candidate.version_id;return (options.hosted ? publishFromWorkflow : publishFrontend)({env,io,fetchImpl,onSnapshot:async value=>state.snapshots.push(value),
     ...(options.realGuards ? {} : {mainCheck,releaseCheck:publicCheck}),...extra});};
   return {state,run,env,before};
 }
@@ -190,11 +212,12 @@ test('diagnostics retain only API method path HTTP status and numeric codes, nev
   });
 });
 
-test('ID-only create acknowledgements are verified through full native GETs with two main checks and inactive version upload', async () => {
+test('ID-only create acknowledgements are verified through full native GETs with main checks around upload and public verification', async () => {
   const f = fixture({bucket:true}); const report = await f.run();
   assert.equal(report.status,'verified'); assert.equal(report.public_health.home,'unreachable');
-  assert.equal(f.state.mainChecks,2); assert.equal(f.state.deploymentPosts.length,1); assert.equal(f.state.assetUploads,1);
-  const events=f.state.events, first=events.indexOf('main-check'), second=events.lastIndexOf('main-check');
+  assert.equal(f.state.mainChecks,3); assert.equal(f.state.deploymentPosts.length,1); assert.equal(f.state.assetUploads,1);
+  const events=f.state.events, first=events.indexOf('main-check'), second=events.indexOf('main-check',first+1);
+  assert.ok(events.lastIndexOf('main-check') > events.indexOf('POST /workers/scripts/class-vision-edge/deployments'));
   assert.ok(first < events.indexOf('POST /workers/scripts/class-vision-edge/assets-upload-session'));
   assert.ok(events.indexOf('POST /workers/scripts/class-vision-edge/versions') < second);
   assert.ok(second < events.indexOf('POST /workers/scripts/class-vision-edge/deployments'));
@@ -204,8 +227,16 @@ test('ID-only create acknowledgements are verified through full native GETs with
 });
 
 test('real safety helper integration keeps GitHub/Cloudflare/public credentials separated using only mocks', async () => {
-  const f=fixture({realGuards:true}); const report=await f.run();
-  assert.equal(report.status,'verified'); assert.equal(f.state.mainChecks,2); assert.equal(report.public_health.home,'unreachable');
+  const f=fixture({realGuards:true,hosted:true}); const report=await f.run();
+  assert.equal(report.status,'verified'); assert.equal(f.state.mainChecks,3);
+  assert.equal(report.public_health.verification_method,'server-rendered-http');
+  assert.equal(report.public_health.backend,'ok');
+  assert.deepEqual(f.state.snapshots[0].provenance,{ci_run:'41',ci_attempt:'1',artifact_id:'123',
+    artifact_digest:f.env.SOURCE_DIST_ARTIFACT_DIGEST,tree_sha256:f.env.VERIFIED_DIST_TREE_SHA256});
+  assert.equal(f.state.deploymentPosts.length,1);
+  assert.deepEqual(f.state.requests.sort(),['/','/login','/static/css/base.css','/static/js/base.js',
+    '/static/vendor/bootstrap.min.css','/static/vendor/bootstrap.bundle.min.js','/_service/status','/api/health'].sort());
+  assert.doesNotMatch(JSON.stringify(report),/synthetic-private|fake-cf-token|fake-readonly-gh-token/);
 });
 
 test('old main before upload skips without Cloudflare requests or rollback', async () => {
@@ -222,10 +253,11 @@ test('trusted workflow rejects a stale run before checking out an old publisher'
   const yaml=readFileSync(new URL('../.github/workflows/deploy.yml',import.meta.url),'utf8');
   const block=yaml.match(/node <<'NODE'\r?\n([\s\S]*?)\r?\n\s*NODE/)[1];
   const run={id:42,workflow_id:442817104,status:'completed',conclusion:'success',head_branch:'main',event:'push',head_repository:{id:7},
-    repository:{full_name:'lizhengyi3003/linlang-vision-frontend'},path:'.github/workflows/ci.yml',head_sha:sha,run_attempt:1};
+    repository:{id:7,full_name:'lizhengyi3003/linlang-vision-frontend'},path:'.github/workflows/ci.yml',head_sha:sha,run_attempt:1};
   let output='';
   const env={RUNNER_TEMP:'fixture',GITHUB_OUTPUT:'output',EXPECTED_REPOSITORY:run.repository.full_name,
-    CURRENT_REPOSITORY:run.repository.full_name,EXPECTED_REPOSITORY_ID:'7',CONTROLLER_SHA:sha};
+    GITHUB_REPOSITORY:run.repository.full_name,GITHUB_REPOSITORY_ID:'7',EXPECTED_REPOSITORY_ID:'7',
+    INPUT_RUN_ID:'42',INPUT_ATTEMPT:'1',INPUT_SHA:sha,GITHUB_SHA:sha,CONTROLLER_SHA:sha};
   const execute=tip=>runInNewContext(block,{process:{env},require:name=>{
     assert.equal(name,'node:fs'); return {
       readFileSync:file=>JSON.stringify(file.endsWith('frontend-source-run.json')?run:{ref:'refs/heads/main',object:{sha:tip}}),
@@ -234,7 +266,17 @@ test('trusted workflow rejects a stale run before checking out an old publisher'
   }});
   assert.throws(()=>execute(oldSha),/no longer current main/); assert.equal(output,'');
   execute(sha); assert.equal(output,`sha=${sha}\nrun_id=42\nrun_attempt=1\n`);
-  output=''; run.event='pull_request'; assert.throws(()=>execute(sha),/Untrusted/); assert.equal(output,'');
+  output='';
+  for (const values of [{event:'pull_request'},{event:'workflow_dispatch'},{run_attempt:2},{id:43},
+    {head_branch:'topic'},{head_repository:{id:9}},{workflow_id:9},{conclusion:'failure'},{path:'other.yml'}]) {
+    const original={...run}; Object.assign(run,values);
+    assert.throws(()=>execute(sha),/Untrusted/); assert.equal(output,'');
+    Object.assign(run,original);
+  }
+  for (const key of ['GITHUB_SHA','INPUT_SHA','CONTROLLER_SHA','GITHUB_REPOSITORY_ID']) {
+    const saved=env[key];env[key]=oldSha;
+    assert.throws(()=>execute(sha),/Untrusted/); assert.equal(output,'');env[key]=saved;
+  }
 });
 
 test('GitHub check failure after upload does not publish or restore anyone', async () => {
@@ -261,8 +303,19 @@ test('assets/upload failures do not roll back a version that was never published
 });
 
 test('another native deployment appearing before publish is not overwritten or rolled back', async () => {
-  const f=fixture({interveneBeforePublish:true}); await assert.rejects(f.run(),/BASELINE_CHANGED_BEFORE_PUBLISH/);
+  const f=fixture({interveneBeforePublish:true});
+  await assert.rejects(f.run(),e=>e.report.cause.code==='BASELINE_CHANGED_BEFORE_PUBLISH' && e.report.rollback.status==='not-attempted');
   assert.equal(f.state.deploymentPosts.length,0); assert.equal(f.state.active.id,ids.intervening);
+});
+
+test('an intervening deployment while the activation intent is recorded prevents the first write',async()=>{
+  const f=fixture({hosted:true});
+  await assert.rejects(f.run({onSnapshot:async snapshot=>{
+    if(snapshot.phase==='activation-attempt') f.state.active={...f.state.active,id:ids.intervening};
+  }}),error=>error.report?.cause.code==='BASELINE_CHANGED_BEFORE_PUBLISH'
+    && error.report.rollback.status==='not-attempted');
+  assert.equal(f.state.deploymentPosts.length,0);
+  assert.equal(f.state.active.id,ids.intervening);
 });
 
 test('verification failure restores the exact previous percentage split and checks every prior SHA, but still fails Actions', async () => {
@@ -329,6 +382,7 @@ test('stale prepared baseline and implicit HTTP promotion cannot activate a cand
   const f=fixture();await assert.rejects(f.run({operation:'promote',candidate:other}),/PREPARED_BASELINE_CHANGED/);
   assert.equal(f.state.deploymentPosts.length,0);
   const real=fixture({realGuards:true});await assert.rejects(real.run({operation:'promote',candidate:prepared}),/BROWSER_PROMOTION_REQUIRED/);
+  await assert.rejects(real.run({operation:'promote',candidate:prepared,releaseCheck:verifyPublicRelease}),/BROWSER_PROMOTION_REQUIRED/);
   assert.equal(real.state.cfCalls,0);
 });
 
@@ -342,10 +396,69 @@ test('main moving during local browser confirmation recovers only its own activa
   assert.equal(f.state.active.id,ids.restored);
 });
 
-test('workflow publishes only an inactive candidate artifact and keeps no hosted browser fallback', () => {
+test('only a successful main push activates the Worker, reusing one verified CI archive', () => {
   const yaml=readFileSync(new URL('../.github/workflows/deploy.yml',import.meta.url),'utf8');
-  assert.match(yaml,/RELEASE_OPERATION: prepare/);assert.match(yaml,/frontend-candidate-/);
-  assert.match(yaml,/run_attempt/);assert.doesNotMatch(yaml,/promote\.mjs|cf_clearance|headless|ignoreHTTPSErrors/);
+  assert.match(yaml,/workflows: \[Frontend CI\]/);
+  for (const gate of ["conclusion == 'success'","event == 'push'","head_branch == 'main'",
+    'head_repository.id == github.event.repository.id','cancel-in-progress: false',
+    'RELEASE_OPERATION: publish','github.event.workflow_run.run_attempt','steps.dist.outputs.tree_sha256',
+    'steps.dist.outputs.artifact_digest','steps.dist.outputs.artifact_id']) assert.ok(yaml.includes(gate),gate);
+  assert.equal(yaml.match(/node cloudflare\/stamp-build\.mjs verify/g)?.length,1);
+  assert.equal(yaml.match(/node cloudflare\/publish\.mjs/g)?.length,1);
+  assert.ok(yaml.indexOf('stamp-build.mjs verify') < yaml.indexOf('secrets.CLOUDFLARE_API_TOKEN'));
+  assert.doesNotMatch(yaml,/workflow_dispatch|frontend-candidate-|upload-artifact|promote\.mjs|browser|node --test|npm |cf_clearance|headless|ignoreHTTPSErrors/i);
+});
+
+test('hosted publisher refuses untrusted contexts and modified trees before contacting any provider',async()=>{
+  for (const env of [{GITHUB_ACTIONS:'false'},{GITHUB_EVENT_NAME:'push'},{GITHUB_REPOSITORY_ID:'7'},
+    {GITHUB_REF:'refs/heads/feature'},{RELEASE_OPERATION:'prepare'},{GITHUB_SHA:oldSha},{CONTROLLER_SHA:oldSha},
+    {SOURCE_CI_RUN_ATTEMPT:''},{SOURCE_DIST_ARTIFACT_DIGEST:'wrong'},{VERIFIED_DIST_TREE_SHA256:'0'.repeat(64)}]) {
+    const f=fixture({hosted:true,env});
+    await assert.rejects(f.run());
+    assert.equal(f.state.mainChecks,0); assert.equal(f.state.cfCalls,0);
+  }
+});
+
+test('automatic mode enforces native profile, version inheritance and pre-activation drift checks',async()=>{
+  for (const [options,code] of [[{wrongProfile:true},/SERVER_PROFILE_MISMATCH/],
+    [{ordinalRace:true},/INHERITANCE_SOURCE_RACED/],[{lostSecret:true},/SECRET_BINDING_NOT_PRESERVED/]]) {
+    const f=fixture({hosted:true,...options});await assert.rejects(f.run(),code);
+    assert.equal(f.state.deploymentPosts.length,0);
+  }
+  const f=fixture({hosted:true});
+  await assert.rejects(f.run({mainCheck:async()=>{if(f.state.uploaded)f.state.latest=ids.other;return true;}}),
+    e=>e.report.cause.code==='CANDIDATE_NATIVE_CONFIGURATION_CHANGED' && e.report.rollback.status==='not-attempted');
+  assert.equal(f.state.deploymentPosts.length,0);
+});
+
+test('a backend challenge restores and HTTP-verifies the previous release, leaving the job failed',async()=>{
+  const f=fixture({hosted:true,realGuards:true,challenge:true});
+  await assert.rejects(f.run(),error=>{
+    const report=safePublishReport(error.report);
+    assert.equal(report.cause.code,'PUBLIC_CHALLENGE');
+    assert.equal(report.rollback.status,'verified');
+    assert.equal(report.rollback.native_status,'restored');
+    assert.equal(report.rollback.http_status,'verified');
+    assert.deepEqual(report.rollback.http_results,[{release:oldSha,status:'verified'}]);
+    assert.equal(report.rollback.browser_status,undefined);
+    return true;
+  });
+  assert.deepEqual(f.state.deploymentPosts.map(item=>item.versions),[[{version_id:ids.next,percentage:100}],f.before.versions]);
+  assert.equal(f.state.requests.filter(path=>path==='/api/health').length,2);
+});
+
+test('automatic verification rechecks main, latest version and ownership before reporting success',async()=>{
+  for(const options of [{mainAnswers:[true,true,false]},{rotateDuringBrowser:true}]){
+    const f=fixture({hosted:true,...options});
+    await assert.rejects(f.run(),e=>e.report.rollback.status==='verified');
+    assert.equal(f.state.active.id,ids.restored);
+  }
+  const f=fixture({hosted:true});
+  await assert.rejects(f.run({releaseCheck:async()=>{
+    f.state.active={...f.state.active,id:ids.intervening};
+    return {verified:true,release:sha};
+  }}),e=>e.report.cause.code==='PUBLISH_SUPERSEDED' && e.report.rollback.status==='skipped-not-owner');
+  assert.equal(f.state.deploymentPosts.length,1);
 });
 
 
@@ -377,7 +490,7 @@ test('a browser challenge before activation leaves the verified production deplo
   }}),/BROWSER_CHALLENGE_REJECTED/);
   assert.equal(f.state.deploymentPosts.length,0);assert.equal(f.state.active.id,ids.before);
 });
-test('native restoration and failed browser recheck are reported separately', async()=>{
+test('native restoration and failed HTTP recheck are reported separately', async()=>{
   const f=fixture({failNewHealth:true,failOldHealth:true});
   await assert.rejects(f.run(),error=>{
     assert.equal(error.report.rollback.status,'failed');assert.equal(error.report.rollback.native_restored,true);
@@ -449,15 +562,15 @@ test('receipt failure cannot relax native ownership when another deployment has 
   assert.equal(f.state.deploymentPosts.length,1);assert.equal(f.state.active.id,ids.intervening);
 });
 
-test('multi-release recovery preserves each safe browser result separately from native restoration',async()=>{
+test('multi-release recovery preserves each safe HTTP result separately from native restoration',async()=>{
   const f=fixture({split:true});const primary=new TypeError('primary-secret');primary.code='BROWSER_PAGE_SCRIPT_ERROR';
   await assert.rejects(f.run({releaseCheck:async({sha:requested})=>{
     if(requested===sha)throw primary;
     if(requested===oldSha2){const error=new Error('rollback-secret');error.code='BROWSER_CHALLENGE_REJECTED';throw error;}
     return {verified:true,release:requested};}}),error=>{
     const safe=safePublishReport(error.report);assert.equal(safe.cause.code,'BROWSER_PAGE_SCRIPT_ERROR');assert.equal(safe.cause.type,'TypeError');
-    assert.equal(safe.rollback.native_status,'restored');assert.equal(safe.rollback.browser_status,'failed');
-    assert.deepEqual(safe.rollback.browser_results,[{release:oldSha,status:'verified'},
+    assert.equal(safe.rollback.native_status,'restored');assert.equal(safe.rollback.http_status,'failed');
+    assert.deepEqual(safe.rollback.http_results,[{release:oldSha,status:'verified'},
       {release:oldSha2,status:'failed',cause:{code:'BROWSER_CHALLENGE_REJECTED',type:'Error'}}]);
     assert.doesNotMatch(JSON.stringify(safe),/primary-secret|rollback-secret/);return true;});
   assert.equal(f.state.deploymentPosts.length,2);
@@ -487,24 +600,24 @@ test('P2-2 allowed-looking report fields cannot retain boxed values or invoke co
   }assert.equal(hooks,0);
 });
 
-test('P2-3 all restored browsers remain verified when the final native ownership check detects takeover',async()=>{
+test('P2-3 restored HTTP checks remain verified when the final native ownership check detects takeover',async()=>{
   const f=fixture({split:true,failNewHealth:true,interveneDuringRecovery:true});
   await assert.rejects(f.run(),error=>{
     assert.equal(error.report.rollback.status,'failed');assert.equal(error.report.rollback.stage,'recheck-native');
-    assert.equal(error.report.rollback.cause.code,'RESTORE_SUPERSEDED');assert.equal(error.report.rollback.browser_status,'verified');
+    assert.equal(error.report.rollback.cause.code,'RESTORE_SUPERSEDED');assert.equal(error.report.rollback.http_status,'verified');
     assert.equal(error.report.rollback.native_recheck_status,'failed');assert.equal(error.report.rollback.native_status,'restored');
-    assert.ok(error.report.rollback.browser_results.every(v=>v.status==='verified'));return true;});
+    assert.ok(error.report.rollback.http_results.every(v=>v.status==='verified'));return true;});
   assert.equal(f.state.deploymentPosts.length,2);assert.equal(f.state.active.id,ids.intervening);
   assert.deepEqual(f.state.deploymentPosts.map(v=>v.versions),[[{version_id:ids.next,percentage:100}],f.before.versions]);
 });
 
-test('P2-3 all restored browsers remain verified when the last native GET fails',async()=>{
+test('P2-3 restored HTTP checks remain verified when the last native GET fails',async()=>{
   const f=fixture({split:true,failNewHealth:true,failFinalRestoreRead:true});
   await assert.rejects(f.run(),error=>{
     assert.equal(error.report.rollback.status,'failed');assert.equal(error.report.rollback.stage,'recheck-native');
-    assert.equal(error.report.rollback.cause.code,'CLOUDFLARE_REQUEST_FAILED');assert.equal(error.report.rollback.browser_status,'verified');
+    assert.equal(error.report.rollback.cause.code,'CLOUDFLARE_REQUEST_FAILED');assert.equal(error.report.rollback.http_status,'verified');
     assert.equal(error.report.rollback.native_recheck_status,'failed');assert.equal(error.report.rollback.native_status,'restored');
-    assert.ok(error.report.rollback.browser_results.every(v=>v.status==='verified'));return true;});
+    assert.ok(error.report.rollback.http_results.every(v=>v.status==='verified'));return true;});
   assert.equal(f.state.deploymentPosts.length,2);
   assert.deepEqual(f.state.deploymentPosts.map(v=>v.versions),[[{version_id:ids.next,percentage:100}],f.before.versions]);
 });

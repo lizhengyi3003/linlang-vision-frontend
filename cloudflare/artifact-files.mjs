@@ -105,7 +105,7 @@ export async function verifiedDist({runId,attempt,sha,token,destination,fetchImp
     || run.head_repository?.id!==REPOSITORY_ID || run.head_branch!=='main' || run.head_sha!==sha
     || run.workflow_id!==CI_WORKFLOW_ID || run.path?.split('@')[0]!=='.github/workflows/ci.yml'
     || run.run_attempt!==attempt || run.status!=='completed' || run.conclusion!=='success'
-    || !['push','workflow_dispatch'].includes(run.event))fail('DIST_UNTRUSTED_CI');
+    || run.event!=='push')fail('DIST_UNTRUSTED_CI');
   const listing=await get('/actions/runs/'+runId+'/artifacts?per_page=100');
   if(!Array.isArray(listing.artifacts) || listing.total_count>100)fail('DIST_ARTIFACT_LIST');
   const choices=listing.artifacts.filter(a=>a.name==='frontend-dist' && a.expired===false);
