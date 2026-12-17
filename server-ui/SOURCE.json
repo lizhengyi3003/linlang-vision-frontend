@@ -90,20 +90,21 @@
     },
     {
       "mode": "100644",
-      "blob": "15e6fc5fe6862bc5becf961d11e2aae0c0531b7d",
+      "blob": "92ddd2487e3d53e3dd8e6d8f05b27e914a392422",
       "sourcePath": "app/static/js/workbench.js",
       "targetPath": "server-ui/static/js/workbench.js",
       "sourceRepository": "lizhengyi3003/linlang-vision-backend",
-      "sourceCommit": "867f8e1ba6470fd79ff5e2ab176c2fb8cbbcabea",
-      "bytes": 30820,
-      "sha256": "3fc1f1ead90375e42829f62aab7f38fc54fd18076d46bb039409462870836d1c",
+      "sourceCommit": "e57f8c0df15650fdf1f4ef425f8635e1aa076774",
+      "bytes": 34690,
+      "sha256": "e04b6e98cc5c10ea2e0ededd77a3a632c52ec69351662603c65291e9038b498d",
       "initialTrainingSource": {
         "repository": "training",
         "commit": "e7fc07cc7795b5464ea2d43d340ee2a50d637899",
         "blob": "b6f6e8c025dee00e2bd622987b81dc351b09543c",
         "bytes": 30428,
         "sha256": "672ef6765fbb6608e442faf4baed87d5b48f46cdb851a66a2495fcc910aea7aa"
-      }
+      },
+      "sourceTree": "6b6120f5a07c66afce05de64c53a2fe95494ffc5"
     },
     {
       "mode": "100644",
@@ -279,13 +280,13 @@
     },
     {
       "mode": "100644",
-      "blob": "8845de3d71f6475a6e50d4ac79b4cef9eb22d9d6",
+      "blob": "86aaef678dd373583923ef28e2d2a5316c28ef50",
       "sourcePath": "app/templates/index.html",
       "targetPath": "server-ui/templates/index.html",
       "sourceRepository": "lizhengyi3003/linlang-vision-backend",
-      "sourceCommit": "63e78a50417caac0b0fee065f7875d168d2b85e8",
-      "bytes": 24482,
-      "sha256": "02efe79905495f42a67786c13b8225728e91a8210addd6419a9a0b13f9d624de",
+      "sourceCommit": "e57f8c0df15650fdf1f4ef425f8635e1aa076774",
+      "bytes": 25741,
+      "sha256": "7a0f5d436dffd14bae7128bb7e0786c579c9be856d7485fd701c53a30875b6eb",
       "initialTrainingSource": {
         "repository": "training",
         "commit": "e7fc07cc7795b5464ea2d43d340ee2a50d637899",
@@ -293,7 +294,7 @@
         "bytes": 21195,
         "sha256": "bc8d8c558f8b07bbb4e11ffcf89e093ea75f5d8f766e9d80ee299e859c162b67"
       },
-      "sourceTree": "72583b31ccfa60bd9ae64e75dbc36c1ca39c0832"
+      "sourceTree": "6b6120f5a07c66afce05de64c53a2fe95494ffc5"
     },
     {
       "mode": "100644",
@@ -316,25 +317,25 @@
   ],
   "finalBackendSource": {
     "repository": "lizhengyi3003/linlang-vision-backend",
-    "commit": "63e78a50417caac0b0fee065f7875d168d2b85e8",
-    "tree": "72583b31ccfa60bd9ae64e75dbc36c1ca39c0832",
+    "commit": "e57f8c0df15650fdf1f4ef425f8635e1aa076774",
+    "tree": "6b6120f5a07c66afce05de64c53a2fe95494ffc5",
     "parents": [
-      "cb9059833b464e5280968bbe1b0d5a7d551198fb"
+      "7931b00dc57bf36ec7e5ba8f1f11fad31c5ec371"
     ],
-    "branch": "feat/linlang-workbench-20261214",
+    "branch": "feat/fr05-history-filters-20261218",
     "sourceKind": "local-feature",
-    "baseCommit": "cb9059833b464e5280968bbe1b0d5a7d551198fb",
+    "baseCommit": "7931b00dc57bf36ec7e5ba8f1f11fad31c5ec371",
     "hostedCi": null,
     "hostedCiStatus": "not-run-for-this-local-feature-commit"
   },
   "checks": {
-    "finalSourceCommit": "63e78a50417caac0b0fee065f7875d168d2b85e8",
+    "finalSourceCommit": "e57f8c0df15650fdf1f4ef425f8635e1aa076774",
     "finalMirrorBlobMatches": 17,
-    "finalChangedFilesMirrored": 5,
+    "finalChangedFilesMirrored": 2,
     "provenanceUpdatedToFinalBackendMain": false,
     "provenanceParentCorrected": true,
     "pendingWorkingTreeChanges": 0,
-    "finalSourceTree": "72583b31ccfa60bd9ae64e75dbc36c1ca39c0832",
+    "finalSourceTree": "6b6120f5a07c66afce05de64c53a2fe95494ffc5",
     "provenanceUpdatedToCommittedFeatureSource": true
   },
   "initialTrainingSource": {
@@ -346,19 +347,17 @@
   },
   "workingTreeProvenance": {
     "repository": "lizhengyi3003/linlang-vision-backend",
-    "baseCommit": "cb9059833b464e5280968bbe1b0d5a7d551198fb",
-    "sourceCommit": "63e78a50417caac0b0fee065f7875d168d2b85e8",
-    "sourceTree": "72583b31ccfa60bd9ae64e75dbc36c1ca39c0832",
+    "baseCommit": "7931b00dc57bf36ec7e5ba8f1f11fad31c5ec371",
+    "sourceCommit": "e57f8c0df15650fdf1f4ef425f8635e1aa076774",
+    "sourceTree": "6b6120f5a07c66afce05de64c53a2fe95494ffc5",
     "status": "committed-local-feature",
     "sourcePaths": [
-      "app/static/css/base.css",
-      "app/templates/base.html",
       "app/templates/index.html",
-      "app/templates/login.html",
-      "app/templates/admin/base_admin.html"
+      "app/static/js/workbench.js",
+      "tests/test_app_public.mjs"
     ],
-    "commit": "63e78a50417caac0b0fee065f7875d168d2b85e8",
-    "note": "Visual v2 source is committed locally. Only the five CSS/template files changed in this revision; all 17 mirror Git blobs match the backend source tree. No hosted CI or production deployment was performed for this feature commit."
+    "commit": "e57f8c0df15650fdf1f4ef425f8635e1aa076774",
+    "note": "FR-05 history filters are committed locally. The two server-rendered UI files are mirrored here; tests/test_app_public.mjs remains backend-only. No hosted CI or production deployment was performed for this feature commit."
   },
   "historicalBackendMain": {
     "repository": "lizhengyi3003/linlang-vision-backend",
