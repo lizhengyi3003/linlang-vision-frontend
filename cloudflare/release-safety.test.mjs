@@ -1,7 +1,7 @@
 import test, {after} from 'node:test';
 import assert from 'node:assert/strict';
 import {performance} from 'node:perf_hooks';
-import {isCurrentMain, verifyPublicRelease, probePublicStatus} from './release-safety.mjs';
+import {isCurrentMain, verifyPublicRelease, probePublicStatus, verifyServerRenderedRelease} from './release-safety.mjs';
 
 // A forgotten fetch mock must fail locally, never use the real network.
 const originalFetch = globalThis.fetch;
@@ -178,4 +178,127 @@ test('challenge markers reject even a release-looking HTTP 200 page', async()=>{
   await assert.rejects(verifyPublicRelease({origin:'https://vision.feichuan.ltd',sha,timeoutMs:20,intervalMs:2,
     fetchImpl:async()=>new Response('<html>challenge</html>',{headers:{'content-type':'text/html',
       'x-class-release':sha,'content-security-policy':"default-src 'self'",'cf-mitigated':'challenge'}})}),/challenge/i);
+});
+
+const pageHeaders = {'x-class-release':sha, 'x-class-app-profile':'server-rendered'};
+const nonce = '0123456789abcdef';
+const loginBody = [
+  '<form id="loginForm"><input id="username"><input id="password" type="password"><button type="submit"></button></form>',
+  '<link href="/static/vendor/bootstrap.min.css"><link href="/static/css/base.css">',
+  '<script nonce="0123456789abcdef" src="/static/js/base.js"></script>',
+  '<script nonce="0123456789abcdef" src="/static/vendor/bootstrap.bundle.min.js"></script>',
+].join('');
+function login(body=loginBody, headers={}) {
+  return new Response(body, {headers:{
+    ...pageHeaders, 'content-type':'text/html; charset=utf-8', 'content-security-policy':"script-src 'self' 'nonce-"+nonce+"'", ...headers,
+  }});
+}
+function redirect(location='/login', headers={}) {
+  return new Response(null, {status:302,headers:{...pageHeaders,location,...headers}});
+}
+const service = () => ({...status(),home:'reachable',api:'ready'});
+function serverFetch(overrides = {}, requests = []) {
+  return async (url, init) => {
+    const {origin:host,pathname:path}=new URL(url);
+    requests.push(path);
+    assert.equal(host,origin); assert.equal(init.method,'GET');
+    assert.equal(init.redirect,'manual'); assert.equal(init.credentials,'omit'); assert.equal(init.cache,'no-store');
+    assert.deepEqual([...new Headers(init.headers).keys()],['accept']);
+    if (overrides[path]) return overrides[path](init);
+    if (path === '/') return redirect();
+    if (path === '/login') return login();
+    if (path === '/_service/status') return json(service());
+    if (path === '/api/health') return json({status:'ok',models:{modes:{static_image:{ready:false}}}});
+    assert.ok(path.startsWith('/static/'));
+    return new Response('asset',{headers:{...pageHeaders,'content-type':path.endsWith('.css')?'text/css':'application/javascript'}});
+  };
+}
+function checkSite(overrides, requests, options={}) {
+  return verifyServerRenderedRelease({origin, sha, fetchImpl:serverFetch(overrides,requests),
+    timeoutMs:1000, intervalMs:1000, ...options});
+}
+
+test('server-rendered release checks a direct login or one same-origin redirect and tolerates offline peripherals',async()=>{
+  for (const root of [()=>login(),()=>redirect(origin+'/login'),()=>redirect()]) {
+    const requests=[];
+    const result=await checkSite({'/':root},requests);
+    assert.equal(result.release,sha);assert.equal(result.verified,true);
+    assert.equal(result.static_files,4);assert.equal(requests.length,8);
+    assert.equal(new Set(requests).size,8);
+  }
+});
+
+test('only matching root and login responses with nonce CSP and referenced resources qualify',async t=>{
+  const cases = [
+    ['foreign redirect','/',()=>redirect('https://other.invalid/login')],
+    ['different path','/',()=>redirect('/admin')],
+    ['stale redirect','/',()=>redirect('/login',{'x-class-release':newer})],
+    ['missing profile','/',()=>redirect('/login',{'x-class-app-profile':''})],
+    ['wrong root HTML','/',()=>login('<h1>offline</h1>')],
+    ['second redirect','/login',()=>redirect()],
+    ['wrong release','/login',()=>login(loginBody,{'x-class-release':newer})],
+    ['wrong profile','/login',()=>login(loginBody,{'x-class-app-profile':'vue'})],
+    ['missing password','/login',()=>login(loginBody.replace('id="password"','id="other"'))],
+    ['missing JS','/login',()=>login(loginBody.replace('/static/js/base.js',''))],
+    ['nonce mismatch','/login',()=>login(loginBody.replaceAll(nonce,'abcdef0123456789'))],
+    ['unsafe script','/login',()=>login(loginBody,{'content-security-policy':"script-src 'nonce-"+nonce+"' 'unsafe-inline'"})],
+    ['oversized document','/login',()=>login(loginBody,{'content-length':'262145'})],
+  ];
+  for (const [name,path,handler] of cases) await t.test(name, async()=>{
+    const requests=[];
+    await assert.rejects(checkSite({[path]:handler},requests),{code:path==='/'?'PUBLIC_ROOT_FAILED':'PUBLIC_LOGIN_FAILED'});
+    assert.deepEqual(requests,path==='/'?['/']:['/','/login']);
+  });
+});
+
+test('asset content, public status and backend health must independently pass',async t=>{
+  const css = '/static/css/base.css', js = '/static/js/base.js';
+  const asset = (content,extra={})=>new Response(content,{headers:{...pageHeaders,'content-type':'text/css',...extra}});
+  const cases = [
+    ['missing CSS',css,()=>new Response(null,{status:404})],
+    ['asset redirect',js,()=>redirect()],
+    ['HTML posing as CSS',css,()=>asset('  <html>error</html>')],
+    ['empty CSS',css,()=>asset('')],
+    ['wrong JS media',js,()=>asset('css')],
+    ['wrong release',css,()=>asset('body{}',{'x-class-release':newer})],
+    ['oversize CSS',css,()=>asset('x'.repeat(1024*1024+1))],
+    ['unavailable status','/_service/status',()=>json(status())],
+    ['stale status','/_service/status',()=>json({...service(),stale:true})],
+    ['old status','/_service/status',()=>json({...service(),age_ms:6001})],
+    ['bad backend','/api/health',()=>json({status:'error'})],
+    ['oversize backend','/api/health',()=>json({status:'ok',text:'x'.repeat(4096)})],
+    ['bad backend media','/api/health',()=>login()],
+    ['backend exception','/api/health',()=>{throw new Error('sensitive diagnostic');}],
+  ];
+  for (const [name,path,handler] of cases) await t.test(name,async()=>{
+    const code=path=== '/api/health'?'PUBLIC_HEALTH_FAILED':path==='/_service/status'?'PUBLIC_STATUS_FAILED':'PUBLIC_STATIC_FAILED';
+    await assert.rejects(checkSite({[path]:handler},[]),error=>error.code===code&&!error.message.includes('sensitive'));
+  });
+});
+
+test('a challenge in a parallel probe stops retries even when an earlier static check failed',async()=>{
+  const requests=[];
+  await assert.rejects(checkSite({
+    '/static/css/base.css':()=>new Response(null,{status:503}),
+    '/api/health':()=>new Response('challenge',{headers:{'cf-mitigated':'challenge'}}),
+  },requests,{intervalMs:1}),{code:'PUBLIC_CHALLENGE'});
+  assert.equal(requests.length,8);
+});
+
+test('read propagation is bounded, challenges are terminal, hung bodies are cancelled',async()=>{
+  const requests=[];
+  let tries=0;
+  const result=await checkSite({'/':()=>++tries<3?redirect('/login',{'x-class-release':newer}):redirect()},requests,{intervalMs:1});
+  assert.equal(result.verified,true);assert.equal(tries,3);
+  tries=0;
+  await assert.rejects(checkSite({'/':()=>{tries++;return redirect('/wrong');}},[],{intervalMs:1}),{code:'PUBLIC_ROOT_FAILED'});
+  assert.equal(tries,3);
+  tries=0;
+  await assert.rejects(checkSite({'/':()=>{tries++;return login(loginBody,{'cf-mitigated':'challenge'});}},[],{intervalMs:1}),
+    {code:'PUBLIC_CHALLENGE'});
+  assert.equal(tries,1);
+  let cancelled=false;
+  await assert.rejects(checkSite({'/login':()=>login(new ReadableStream({cancel(){cancelled=true;}}))},[],{timeoutMs:50}),
+    {code:'PUBLIC_LOGIN_FAILED'});
+  assert.equal(cancelled,true);
 });

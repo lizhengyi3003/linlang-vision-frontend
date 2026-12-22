@@ -36,7 +36,7 @@ tests/offline.test.mjs  离线、认证、取消、恢复及预览限频测试
 
 `cloudflare/` 与 `.github/workflows/deploy.yml` 由部署负责人独立维护。前端导出和构建不得覆盖这些文件。
 
-## 同源运行契约
+## 原 Vue 应用的同源运行契约
 
 前端按站点根路径部署，使用 hash 路由，如 `/#records`，无需把所有未知路径回退到 `index.html`。
 
@@ -100,9 +100,9 @@ tests/offline.test.mjs  离线、认证、取消、恢复及预览限频测试
 
 全部检查成功后上传 `dist/`，制品名称固定为 **frontend-dist**，保留 **7 天**。制品根包含 `index.html` 和 `assets/`，不包含后端、模型、凭据或 `node_modules`。
 
-发布链为用户自有 `lizhengyi3003/linlang-vision-frontend` 的 **Frontend CI → Deploy Cloudflare**。部署工作流独立验证本仓库、main、成功结论和确切 `head_sha`，仅消费对应成功 CI run 的 `frontend-dist` 制品；PR 产生的成功制品不构成生产发布授权。构建 CI 不使用生产 Secrets，也不包含发布步骤。
+**推送到 `main` 后自动发布。** [Frontend CI](.github/workflows/ci.yml) 测试和构建一次。[Deploy Cloudflare](.github/workflows/deploy.yml) 仅响应本仓库 `main` 上由 `push` 触发且成功的构建，核对当前提交、运行编号、尝试次数、ZIP 摘要和文件树后，复用同一份 `frontend-dist` 上传并激活 `class-vision-edge`。PR 和手动运行的 CI 只做检查。部署阶段无需本机浏览器、独立聊天、签名或人工提升。
 
-本分支将 Deploy Cloudflare 收紧为 **仅上传未部署的候选 version**：绑定源 dist 的完整 attempt、artifact digest 和文件树，再由本机受信控制器完成原生核对、可见 Edge 检查与人工确认。绿色准备 job 不代表生产已切流或已健康。共享 BFM 保持原状，challenge 一律不能作为成功。完整操作及故障边界见 [发布门禁说明](cloudflare/RELEASE_GATE.md)。
+当前 `server-rendered` 入口由 Worker 转发至 Jinja 应用。切流后，工作流通过 `https://vision.feichuan.ltd` 检查首页、登录页、四个静态资源、`/_service/status` 和 `/api/health`。只有公网检查和原生部署复核均通过才记录 `verified`。失败时若在服部署仍归本次发布所有，工作流自动恢复切流前的版本和流量比例，并保持本次任务失败。详见[发布与回退说明](cloudflare/RELEASE_GATE.md)。
 
 前后端仓库已于 2026-12-06 完成用户自有 **public** 可见性设置（后端为 `lizhengyi3003/linlang-vision-backend`）。旧训练平台仓库仅作保留来源，不参与推送或 Cloudflare 构建。根据部署负责人交接，实际发布使用 GitHub Actions，Cloudflare 原生 Workers Builds 连接为 `[]`，无训练仓库关联，也没有第二条原生 Git 自动发布入口。本次文档任务不变更仓库可见性或部署关联。
 
