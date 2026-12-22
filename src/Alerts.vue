@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { Check, CircleAlert, Filter, Siren, X } from 'lucide-vue-next'
-import { alertLabels, api, errorText, formatTime, json, localDate, modeLabels } from './api'
+import { alertLabels, api, errorText, formatCandidateScore, formatTime, json, localDate, modeLabel } from './api'
 import type { Alert, Counts, RecognitionMode } from './api'
 
 const props = defineProps<{ counts: Counts; canReview: boolean }>()
@@ -79,9 +79,9 @@ onMounted(load)
   <section class="card">
     <div class="section-head"><div class="section-title"><Siren :size="18" /><h2>候选告警</h2></div></div>
     <div v-if="!rows.length" class="empty"><CircleAlert :size="28" /><strong>暂无符合条件的告警</strong></div>
-    <div v-else class="table-scroll"><table><thead><tr><th>候选档案</th><th>告警时间</th><th>相似度</th><th>复核状态</th><th>操作</th></tr></thead>
-      <tbody><tr v-for="row in rows" :key="row.id"><td><strong>{{ row.code }}</strong><span class="secondary">{{ row.label }} · {{ modeLabels[row.mode] }}</span></td>
-        <td>{{ formatTime(row.created_at) }}</td><td class="mono">{{ row.score.toFixed(3) }}</td>
+    <div v-else class="table-scroll"><table><thead><tr><th>候选档案</th><th>告警时间</th><th>候选分数</th><th>复核状态</th><th>操作</th></tr></thead>
+      <tbody><tr v-for="row in rows" :key="row.id"><td><strong>{{ row.code }}</strong><span class="secondary">{{ row.label }} · {{ modeLabel(row.mode) }}</span></td>
+        <td>{{ formatTime(row.created_at) }}</td><td class="mono">{{ formatCandidateScore(row.score) }}</td>
         <td><span class="status-tag" :class="row.state === 'pending' ? 'amber' : row.state === 'confirmed' ? 'good' : 'muted'">{{ alertLabels[row.state] }}</span></td>
         <td><button class="text-button" type="button" @click="select(row)">查看抓拍</button></td></tr></tbody></table></div>
     <div v-if="page || hasNext" class="pagination"><button class="button" :disabled="page === 0" @click="changePage(-1)">上一页</button>
@@ -92,7 +92,7 @@ onMounted(load)
       <div class="section-head"><h2>候选抓拍 · {{ chosen.code }}</h2><button class="icon-button" type="button" title="关闭" @click="chosen = null"><X :size="19" /></button></div>
       <div class="modal-body">
         <img class="evidence" :src="'/api/alerts/' + chosen.id + '/image'" :alt="'候选抓拍 ' + chosen.code" />
-        <div class="review-meta"><span>{{ formatTime(chosen.created_at) }}</span><strong>相似度 {{ chosen.score.toFixed(3) }}</strong><span>{{ alertLabels[chosen.state] }}</span></div>
+        <div class="review-meta"><span>{{ formatTime(chosen.created_at) }}</span><strong v-if="chosen.identity_match === true">相似度 {{ formatCandidateScore(chosen.score) }}</strong><strong v-else>候选分数 {{ formatCandidateScore(chosen.score) }}</strong><span>{{ alertLabels[chosen.state] }}</span></div>
         <label>复核备注<textarea v-model="note" rows="3" maxlength="1000" :disabled="chosen.state !== 'pending' || !canReview" /></label>
         <p v-if="error" class="feedback error" role="alert">{{ error }}</p>
         <div v-if="chosen.state === 'pending' && canReview" class="actions">

@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { Aperture, ArrowUp, Bot, Check, CornerDownLeft, FileImage, History, Paperclip, Plus, Settings2, X } from 'lucide-vue-next'
-import { alertLabels, api as baseApi, businessReady, connection as service, ensureAvailable, errorText, formatTime, json, RequestScope } from './api'
+import { alertLabels, api as baseApi, businessReady, connection as service, ensureAvailable, errorText, formatCandidateScore, formatTime, json, RequestScope } from './api'
 import type { ApiOptions } from './api'
 import type { Face, RecognitionMode } from './api'
 
 interface ToolResult {
   tool: string; error?: string; dataset?: string; faces?: Face[]; objects?: Face[];
-  records?: { code: string; label: string; enabled?: boolean; state?: string; score?: number }[]
+  records?: { code: string; label: string; enabled?: boolean; state?: string; score?: number | null }[]
 }
 interface Chat { id: string; question: string; answer: string; results: ToolResult[]; created_at: number }
 interface Attachment { id: string; source: string; name: string }
@@ -247,13 +247,13 @@ async function send() {
               <p v-if="result.error" class="negative">{{ result.error }}</p>
               <p v-for="(face, faceIndex) in result.faces ?? result.objects" :key="faceIndex">
                 {{ face.code ? face.code + ' · ' + face.label + ' · ' : '' }}{{ face.message }}
-                <b v-if="face.score !== undefined">{{ face.score.toFixed(3) }}</b>
+                <b v-if="face.score !== undefined && face.score !== null">{{ formatCandidateScore(face.score) }}</b>
               </p>
               <template v-if="result.records">
                 <p v-if="!result.records.length">未检索到符合条件的记录</p>
                 <p v-for="(record, pos) in result.records" :key="pos">{{ record.code }} · {{ record.label }}
                   <span v-if="record.state"> · {{ alertLabels[record.state] }}</span>
-                  <b v-if="record.score !== undefined">{{ record.score.toFixed(3) }}</b></p>
+                  <b v-if="record.score !== undefined && record.score !== null">{{ formatCandidateScore(record.score) }}</b></p>
               </template>
             </div>
           </div></div>

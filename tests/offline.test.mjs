@@ -280,6 +280,48 @@ test('Dashboard retains stale alerts, bounds preview to 1fps, pauses hidden prev
   } finally {mounted?.unmount(); env.restore();}
 });
 
+test('live display tolerates missing scores and partial camera history without guessing identity or mode', async () => {
+  const env = environment(() => json(ready()));
+  try {
+    const loaded = await modules(); authorize(loaded.api);
+    const alert = {id: 'a1', code: 'A1', label: '候选项', score: null, identity_match: false, mode: 'unknown', state: 'pending', review_note: '', reviewed_at: null, created_at: 1000};
+    const alertComponent = await loaded.component('Alerts.vue', true, `rows.value = [${JSON.stringify(alert)}, ${JSON.stringify({...alert, id: 'a0', code: 'A0', score: 0})}]; chosen.value = rows.value[0]`);
+    let output = await renderToString(Vue.createSSRApp(alertComponent, {counts: {pending: 1, confirmed: 0, dismissed: 0}, canReview: true}));
+    assert.ok(output.includes('—'), 'missing candidate score is shown as unavailable');
+    assert.ok(output.includes('0.000'), 'a real zero score remains visible');
+    assert.ok(!output.includes('相似度'), 'a non identity-match candidate is not called a similarity');
+
+    const camera = {id: 'laptop', state: 'offline', size: [], faces: [], detections: [], last_session: null};
+    const rows = [
+      {id: 'missing', state: 'completed', created_at: 1000, metrics: {processed: 2}},
+      {id: 'object', state: 'completed', created_at: 1000, metrics: {mode: 'object', processed: 4, fps: 0, dropped: 0, p95_ms: 0}},
+      {id: 'unknown', state: 'completed', created_at: 1000, metrics: {mode: 'future-mode', processed: 1, fps: 1}},
+    ];
+    const control = {device: Vue.ref(''), devices: Vue.ref([]), active: Vue.ref(false), opening: Vue.ref(false), activeDeviceId: Vue.ref(''),
+      streamState: Vue.ref(''), message: Vue.ref(''), start() {}, stop() {}, async selectDevice() {}, async refreshDevices() {return [];}};
+    const dashboardComponent = await loaded.component('Dashboard.vue', true, `selection.value = 'history'; history.value = ${JSON.stringify(rows)}`);
+    output = await renderToString(Vue.createSSRApp(dashboardComponent, {camera, counts: {pending: 0, confirmed: 0, dismissed: 0}, canPublish: false, canEnroll: false, liveFresh: true, control}));
+    assert.ok(!output.includes('人脸识别'), 'missing or unknown mode is never guessed to be face');
+    assert.ok(output.includes('物体识别') && output.includes('0 FPS') && output.includes('0 ms'), 'known mode and explicit zeros remain visible');
+    assert.ok(output.includes('未知识别模式') && output.includes('P95 延迟') && output.includes('分析帧'), 'unknown modes and absent metrics are labeled without fabricated units');
+    const liveComponent = await loaded.component('Dashboard.vue', true);
+    output = await renderToString(Vue.createSSRApp(liveComponent, {camera: {...camera, state: 'online', mode: 'future-mode'}, counts: {pending: 0, confirmed: 0, dismissed: 0},
+      canPublish: false, canEnroll: false, liveFresh: true, control}));
+    assert.match(output, /metric-value[^>]*>—<small>FPS<\/small>/, 'missing live FPS remains unknown instead of becoming 0.0');
+    output = await renderToString(Vue.createSSRApp(liveComponent, {camera: {...camera, state: 'awaiting_frame'}, counts: {pending: 0, confirmed: 0, dismissed: 0},
+      canPublish: false, canEnroll: false, liveFresh: true, control}));
+    assert.ok(output.includes('等待画面'), 'the backend awaiting_frame state has a readable label');
+
+    const assistant = await loaded.component('Assistant.vue', true, `thread.value = [{id: 'fixture-chat', question: 'q', answer: 'a', created_at: 1000, results: [
+      {tool: 'identify_face', faces: [{status: 'ok', message: '缺少分数'}, {status: 'ok', message: '真实零分', score: 0}]},
+      {tool: 'query_records', records: [{code: 'A', label: '缺少分数', score: null}, {code: 'B', label: '真实零分', score: 0}]}
+    ]}]`);
+    output = await renderToString(Vue.createSSRApp(assistant, {canAttach: false, canCapture: false}));
+    assert.ok(output.includes('缺少分数') && output.includes('真实零分'));
+    assert.equal((output.match(/0\.000/g) ?? []).length, 2, 'assistant preserves finite zero scores on both result forms');
+  } finally {env.restore();}
+});
+
 test('recovery waits for chained page GETs before one SSE, including changed permissions', async () => {
   let home = true, changed = false, immediate = false, finishList, finishDetail;
   const env = environment(path => {
