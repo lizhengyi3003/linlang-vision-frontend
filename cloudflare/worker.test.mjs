@@ -1,24 +1,149 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
 import worker, {namespace, originHeaders, MAX_REQUEST_BYTES} from './worker.mjs';
 
 const env = {PUBLIC_ORIGIN:'https://vision.feichuan.ltd', ORIGIN_URL:'https://origin-vision.feichuan.ltd',
   CF_ACCESS_CLIENT_ID:'fixture-id', CF_ACCESS_CLIENT_SECRET:'fixture-secret'};
+const serverRenderedEnv = {...env, ORIGIN_APP_PROFILE:'server-rendered', FRONTEND_RELEASE:'a'.repeat(40)};
+const nonceCsp = "default-src 'self'; script-src 'self' 'nonce-AbCdEf0123456789+/=='; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
 test('namespace matching never treats /apix as /api', () => {
   assert.equal(namespace('/api', 'api'), true);
   assert.equal(namespace('/api/me', 'api'), true);
   assert.equal(namespace('/apix', 'api'), false);
 });
+test('metadata explicitly binds the server-rendered profile and runs the Worker first for its routes', async () => {
+  const metadata=JSON.parse(await readFile(new URL('./metadata.json',import.meta.url),'utf8'));
+  assert.equal(metadata.bindings.find(binding=>binding.name==='ORIGIN_APP_PROFILE')?.text,'server-rendered');
+  const first=metadata.assets.config.run_worker_first;
+  for(const route of ['/','/login','/admin','/admin/*','/big-screen','/static','/static/*','/api','/api/*','/ws','/ws/*','/_service','/_service/*']) {
+    assert.equal(first.includes(route),true,`missing run_worker_first ${route}`);
+  }
+});
 test('origin receives only the fixed credentials, session cookie and trusted scheme', () => {
   const headers = originHeaders(new Request(`${env.PUBLIC_ORIGIN}/api/me`, {headers:{
     'CF-Access-Client-Secret':'attacker', 'X-Forwarded-Proto':'http', Forwarded:'host=attacker',
-    Cookie:'CF_Authorization=privileged; port_session=fixture-session; other=secret',
+    Cookie:'CF_Authorization=privileged; port_session=fixture-session; smuggling_session=fixture-smuggling; other=secret',
   }}), env);
   assert.equal(headers.get('CF-Access-Client-Secret'), 'fixture-secret');
-  assert.equal(headers.get('Cookie'), 'port_session=fixture-session');
+  assert.equal(headers.get('Cookie'), 'port_session=fixture-session; smuggling_session=fixture-smuggling');
   assert.equal(headers.get('Forwarded'), null);
   assert.equal(headers.get('X-Forwarded-Proto'), 'https');
+});
+
+test('server-rendered profile proxies only explicit pages and static paths with a release marker', async () => {
+  const original = globalThis.fetch; const seen=[];
+  globalThis.fetch = async (url, options) => {
+    seen.push({url:String(url), options});
+    if (new URL(url).pathname === '/') return new Response(null,{status:302,headers:{Location:'/login'}});
+    const headers = new Headers({'Content-Type':new URL(url).pathname.startsWith('/static/')?'text/javascript':'text/html',
+      'Content-Security-Policy':nonceCsp});
+    headers.append('Set-Cookie','port_session=legacy; Path=/; HttpOnly');
+    headers.append('Set-Cookie','smuggling_session=current; Path=/; Secure; HttpOnly');
+    headers.append('Set-Cookie','other_cookie=private; Path=/');
+    headers.append('Set-Cookie','smuggling_session=domain-cookie; Domain=origin-vision.feichuan.ltd; Path=/');
+    return new Response('server-rendered',{status:200,headers});
+  };
+  try {
+    const root = await worker.fetch(new Request(`${env.PUBLIC_ORIGIN}/`),serverRenderedEnv);
+    assert.equal(root.status,302); assert.equal(root.headers.get('Location'),'/login');
+    assert.equal(root.headers.get('X-Class-Release'),'a'.repeat(40));
+    const page = await worker.fetch(new Request(`${env.PUBLIC_ORIGIN}/admin/users`),serverRenderedEnv);
+    assert.equal(page.status,200); assert.equal(page.headers.get('Content-Security-Policy'),nonceCsp);
+    assert.equal(page.headers.get('X-Class-Release'),'a'.repeat(40));
+    assert.equal(page.headers.get('X-Class-App-Profile'),'server-rendered');
+    assert.deepEqual(page.headers.getSetCookie(),[
+      'port_session=legacy; Path=/; HttpOnly; Secure',
+      'smuggling_session=current; Path=/; Secure; HttpOnly',
+    ]);
+    const asset = await worker.fetch(new Request(`${env.PUBLIC_ORIGIN}/static/js/base.js`),serverRenderedEnv);
+    assert.equal(asset.status,200); assert.equal(asset.headers.get('X-Class-Release'),'a'.repeat(40));
+    const head = await worker.fetch(new Request(`${env.PUBLIC_ORIGIN}/login`,{method:'HEAD'}),serverRenderedEnv);
+    assert.equal(head.status,200);
+    assert.deepEqual(seen.map(item=>new URL(item.url).pathname),['/','/admin/users','/static/js/base.js','/login']);
+    assert.equal(seen[3].options.method,'HEAD');
+    assert.equal(seen.every(item=>item.options.headers.get('CF-Access-Client-Id')==='fixture-id'),true);
+  } finally {globalThis.fetch=original}
+});
+
+test('server-rendered HTML fails closed without a safe nonce CSP or valid release binding', async () => {
+  const original=globalThis.fetch;
+  globalThis.fetch=async()=>new Response('<html>page</html>',{headers:{'Content-Type':'text/html','Content-Security-Policy':"default-src 'self'; script-src 'self' 'unsafe-inline'"}});
+  try {
+    let response=await worker.fetch(new Request(`${env.PUBLIC_ORIGIN}/login`),serverRenderedEnv);
+    assert.equal(response.status,502); assert.equal((await response.json()).code,'ORIGIN_CSP_UNAVAILABLE');
+    response=await worker.fetch(new Request(`${env.PUBLIC_ORIGIN}/login`),{...serverRenderedEnv,FRONTEND_RELEASE:undefined});
+    assert.equal(response.status,503); assert.equal((await response.json()).code,'ORIGIN_RELEASE_UNAVAILABLE');
+  } finally {globalThis.fetch=original}
+});
+
+test('server-rendered redirects must stay on the public origin', async () => {
+  const original=globalThis.fetch;
+  globalThis.fetch=async()=>new Response('{"redirect":"bad"}',{status:302,headers:{Location:'https://attacker.example/login','Content-Type':'application/json'}});
+  try {
+    const response=await worker.fetch(new Request(`${env.PUBLIC_ORIGIN}/`),serverRenderedEnv);
+    assert.equal(response.status,503); assert.equal((await response.json()).code,'ORIGIN_AUTH_ERROR');
+  } finally {globalThis.fetch=original}
+});
+
+test('server-rendered health maps bounded application health into the public schema', async () => {
+  const originalFetch=globalThis.fetch, originalCaches=globalThis.caches;
+  let saved,requested;
+  globalThis.caches={default:{match:async()=>saved?.clone(),put:async(_key,value)=>{saved=value}}};
+  globalThis.fetch=async(url,options)=>{
+    requested={url:String(url),options};
+    return Response.json({status:'ok',models:{yunet:{ready:true,file_path:'must-not-escape'},
+      modes:{static_image:{ready:true},flow:{ready:false}}},private:'must-not-escape'});
+  };
+  try {
+    const response=await worker.fetch(new Request(`${env.PUBLIC_ORIGIN}/_service/status`,{headers:{Cookie:'smuggling_session=private'}}),serverRenderedEnv);
+    const data=await response.json();
+    assert.equal(requested.url,`${env.ORIGIN_URL}/api/health`); assert.equal(requested.options.headers.get('Cookie'),null);
+    assert.equal(data.api,'ready'); assert.equal(data.home,'reachable');
+    assert.deepEqual(data.models,{face:'ready',object:'ready'}); assert.equal(data.camera,'unknown');
+    assert.equal(data.private,undefined); assert.equal(JSON.stringify(data).includes('must-not-escape'),false);
+  } finally {globalThis.fetch=originalFetch;globalThis.caches=originalCaches}
+});
+
+test('oversized server-rendered health falls back without exposing payload', async () => {
+  const originalFetch=globalThis.fetch, originalCaches=globalThis.caches;
+  let saved;
+  globalThis.caches={default:{match:async()=>saved?.clone(),put:async(_key,value)=>{saved=value}}};
+  globalThis.fetch=async()=>new Response('x'.repeat(4097),{headers:{'Content-Type':'application/json'}});
+  try {
+    const response=await worker.fetch(new Request(`${env.PUBLIC_ORIGIN}/_service/status`),serverRenderedEnv);
+    const data=await response.json();
+    assert.equal(data.home,'unreachable'); assert.equal(data.api,'unavailable');
+    assert.deepEqual(data.models,{face:'unknown',object:'unknown'});
+  } finally {globalThis.fetch=originalFetch;globalThis.caches=originalCaches}
+});
+
+test('WebSocket 101 and its socket are forwarded through the existing origin', async () => {
+  const originalFetch=globalThis.fetch, OriginalResponse=globalThis.Response;
+  const socket={send(){},close(){}}; let forwarded;
+  class EdgeResponse extends OriginalResponse {
+    constructor(body,init={}) {
+      if(init.status===101) return {status:101,webSocket:init.webSocket,headers:new Headers(init.headers)};
+      super(body,init);
+    }
+  }
+  globalThis.Response=EdgeResponse;
+  globalThis.fetch=async(url,options)=>{
+    forwarded={url:String(url),options};
+    return {status:101,webSocket:socket,headers:new Headers({'Set-Cookie':'smuggling_session=s; Path=/; Secure'})};
+  };
+  try {
+    const request={url:`${env.PUBLIC_ORIGIN}/ws/cameras/laptop/ingest`,method:'GET',
+      headers:new Headers({Origin:env.PUBLIC_ORIGIN,Upgrade:'websocket',Cookie:'smuggling_session=ws; other=no'}),
+      signal:new AbortController().signal,body:null};
+    const response=await worker.fetch(request,env);
+    assert.equal(response.status,101); assert.equal(response.webSocket,socket);
+    assert.equal(new URL(forwarded.url).pathname,'/ws/cameras/laptop/ingest');
+    assert.equal(forwarded.options.headers.get('Cookie'),'smuggling_session=ws');
+    assert.equal(forwarded.options.headers.get('Origin'),env.PUBLIC_ORIGIN);
+    assert.equal(forwarded.options.headers.has('token'),false);
+  } finally {globalThis.fetch=originalFetch;globalThis.Response=OriginalResponse}
 });
 test('missing assets, internal paths and namespace roots are not SPA pages', async () => {
   for (const path of ['/assets/missing.js','/_internal/health','/_service']) {

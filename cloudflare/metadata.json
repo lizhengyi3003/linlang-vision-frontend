@@ -3,13 +3,14 @@
   "compatibility_date": "2026-12-06",
   "bindings": [
     {"type": "plain_text", "name": "PUBLIC_ORIGIN", "text": "https://vision.feichuan.ltd"},
-    {"type": "plain_text", "name": "ORIGIN_URL", "text": "https://origin-vision.feichuan.ltd"}
+    {"type": "plain_text", "name": "ORIGIN_URL", "text": "https://origin-v11-vision.feichuan.ltd"},
+    {"type": "plain_text", "name": "ORIGIN_APP_PROFILE", "text": "server-rendered"}
   ],
   "assets": {
     "config": {
       "html_handling": "auto-trailing-slash",
       "not_found_handling": "none",
-      "run_worker_first": ["/api", "/api/*", "/ws", "/ws/*", "/_service", "/_service/*"]
+      "run_worker_first": ["/", "/login", "/admin", "/admin/*", "/big-screen", "/static", "/static/*", "/api", "/api/*", "/ws", "/ws/*", "/_service", "/_service/*"]
     }
   },
   "observability": {

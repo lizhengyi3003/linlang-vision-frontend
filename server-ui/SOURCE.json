@@ -1,0 +1,413 @@
+{
+  "schemaVersion": 1,
+  "trainingSource": {
+    "repository": "lizhengyi3003/linlang-vision-backend",
+    "commit": "63e78a50417caac0b0fee065f7875d168d2b85e8",
+    "paths": {
+      "app/static/": "server-ui/static/",
+      "app/templates/": "server-ui/templates/"
+    },
+    "description": "Historical local feature provenance retained for the initial mirror; final runtime source is finalBackendSource below."
+  },
+  "rendering": {
+    "repository": "lizhengyi3003/linlang-vision-backend",
+    "module": "app.application",
+    "templateRoot": "app/templates",
+    "staticRoot": "app/static",
+    "mode": "FastAPI/Jinja2 server-rendered HTML and backend-served static resources; Tornado WebSocket service",
+    "frontendMirrorIsRuntime": false,
+    "viteBuildIncludesMirror": false
+  },
+  "files": [
+    {
+      "mode": "100644",
+      "blob": "dd2b984c64d47a245e13f2ae49afba7c5fa8f717",
+      "sourcePath": "app/static/css/base.css",
+      "targetPath": "server-ui/static/css/base.css",
+      "sourceRepository": "lizhengyi3003/linlang-vision-backend",
+      "sourceCommit": "0fbfa137dd3dc2d0081ea9d043f1f1794b8f1360",
+      "bytes": 28341,
+      "sha256": "8cd154de774bb03d83778d848796706af751169f3278bd2512b2937175ddfb16",
+      "initialTrainingSource": {
+        "repository": "training",
+        "commit": "e7fc07cc7795b5464ea2d43d340ee2a50d637899",
+        "blob": "dc52eab0de04c5d989827fd43914151efd42bc78",
+        "bytes": 5570,
+        "sha256": "33840b28a37125e8f58b314e113f13ad3a4b754ecbc7f1a6122bd681a8de29c2"
+      },
+      "sourceTree": "cf386d2d211f419dc49e6138d72d4489c7643ca3"
+    },
+    {
+      "mode": "100644",
+      "blob": "9e2a81bdc0adf44e2759b79da7e9fd26b5fdee98",
+      "sourcePath": "app/static/js/admin.js",
+      "targetPath": "server-ui/static/js/admin.js",
+      "sourceRepository": "lizhengyi3003/linlang-vision-backend",
+      "sourceCommit": "8096e2e84021280e2b1f937f81a784315d0ecf9e",
+      "bytes": 24705,
+      "sha256": "e018169103f265591ef117e1e2905168a290de6922489819fd16763000e99f71",
+      "initialTrainingSource": {
+        "repository": "training",
+        "commit": "e7fc07cc7795b5464ea2d43d340ee2a50d637899",
+        "blob": "225ec93fdc792d3a0c90b7399c5541be73592807",
+        "bytes": 16037,
+        "sha256": "6d2b33615a0b42c2ffa894c2989051efa8426b5d89c815f17d29b6e0ea8758af"
+      },
+      "sourceTree": "cf386d2d211f419dc49e6138d72d4489c7643ca3"
+    },
+    {
+      "mode": "100644",
+      "blob": "bcab3b3177b7b36dd87c9615710bf3e458d7f11c",
+      "sourcePath": "app/static/js/base.js",
+      "targetPath": "server-ui/static/js/base.js",
+      "sourceRepository": "lizhengyi3003/linlang-vision-backend",
+      "sourceCommit": "8096e2e84021280e2b1f937f81a784315d0ecf9e",
+      "bytes": 8655,
+      "sha256": "13a2d82f5e383b75e9792409439fb906778d250f37156b3f020bb72d2f1560bb",
+      "initialTrainingSource": {
+        "repository": "training",
+        "commit": "e7fc07cc7795b5464ea2d43d340ee2a50d637899",
+        "blob": "5549b23abbb60d03f23ae204ed0a8699c49537bd",
+        "bytes": 4963,
+        "sha256": "8c54c75d56d12d03c6be71306a4d1d952c80199494ac4f1711848fc996793b9a"
+      },
+      "sourceTree": "cf386d2d211f419dc49e6138d72d4489c7643ca3"
+    },
+    {
+      "mode": "100644",
+      "blob": "93ff904f7b0bf2e142a386b492dfbb83d9d08cde",
+      "sourcePath": "app/static/js/big_screen.js",
+      "targetPath": "server-ui/static/js/big_screen.js",
+      "sourceRepository": "lizhengyi3003/linlang-vision-backend",
+      "sourceCommit": "8096e2e84021280e2b1f937f81a784315d0ecf9e",
+      "bytes": 8270,
+      "sha256": "df549bfb7de1ffe4705830cf601052f95306b3cf4b1d03f0421fd9d1d00664a5",
+      "initialTrainingSource": {
+        "repository": "training",
+        "commit": "e7fc07cc7795b5464ea2d43d340ee2a50d637899",
+        "blob": "93ff904f7b0bf2e142a386b492dfbb83d9d08cde",
+        "bytes": 8270,
+        "sha256": "df549bfb7de1ffe4705830cf601052f95306b3cf4b1d03f0421fd9d1d00664a5"
+      },
+      "sourceTree": "cf386d2d211f419dc49e6138d72d4489c7643ca3"
+    },
+    {
+      "mode": "100644",
+      "blob": "c57ff00edd39bbbd1003dcd00033a1c0a37d0f3a",
+      "sourcePath": "app/static/js/workbench.js",
+      "targetPath": "server-ui/static/js/workbench.js",
+      "sourceRepository": "lizhengyi3003/linlang-vision-backend",
+      "sourceCommit": "8096e2e84021280e2b1f937f81a784315d0ecf9e",
+      "bytes": 45061,
+      "sha256": "c1bb51eaff507174c7fb04a3d3a1b571425d80610b02138cd94dd3a85b2f9e05",
+      "initialTrainingSource": {
+        "repository": "training",
+        "commit": "e7fc07cc7795b5464ea2d43d340ee2a50d637899",
+        "blob": "b6f6e8c025dee00e2bd622987b81dc351b09543c",
+        "bytes": 30428,
+        "sha256": "672ef6765fbb6608e442faf4baed87d5b48f46cdb851a66a2495fcc910aea7aa"
+      },
+      "sourceTree": "cf386d2d211f419dc49e6138d72d4489c7643ca3"
+    },
+    {
+      "mode": "100644",
+      "blob": "04e9185bd638bb11ef576be7b8439f2a7bdcb05e",
+      "sourcePath": "app/static/vendor/bootstrap.bundle.min.js",
+      "targetPath": "server-ui/static/vendor/bootstrap.bundle.min.js",
+      "sourceRepository": "lizhengyi3003/linlang-vision-backend",
+      "sourceCommit": "8096e2e84021280e2b1f937f81a784315d0ecf9e",
+      "bytes": 80721,
+      "sha256": "0833b2e9c3a26c258476c46266e6877fc75218625162e0460be9a3a098a61c6c",
+      "initialTrainingSource": {
+        "repository": "training",
+        "commit": "e7fc07cc7795b5464ea2d43d340ee2a50d637899",
+        "blob": "04e9185bd638bb11ef576be7b8439f2a7bdcb05e",
+        "bytes": 80721,
+        "sha256": "0833b2e9c3a26c258476c46266e6877fc75218625162e0460be9a3a098a61c6c"
+      },
+      "sourceTree": "cf386d2d211f419dc49e6138d72d4489c7643ca3"
+    },
+    {
+      "mode": "100644",
+      "blob": "39934146ffdc3af1e17b83657576b2d21f3cbecd",
+      "sourcePath": "app/static/vendor/bootstrap.min.css",
+      "targetPath": "server-ui/static/vendor/bootstrap.min.css",
+      "sourceRepository": "lizhengyi3003/linlang-vision-backend",
+      "sourceCommit": "8096e2e84021280e2b1f937f81a784315d0ecf9e",
+      "bytes": 232803,
+      "sha256": "3c8f27e6009ccfd710a905e6dcf12d0ee3c6f2ac7da05b0572d3e0d12e736fc8",
+      "initialTrainingSource": {
+        "repository": "training",
+        "commit": "e7fc07cc7795b5464ea2d43d340ee2a50d637899",
+        "blob": "39934146ffdc3af1e17b83657576b2d21f3cbecd",
+        "bytes": 232803,
+        "sha256": "3c8f27e6009ccfd710a905e6dcf12d0ee3c6f2ac7da05b0572d3e0d12e736fc8"
+      },
+      "sourceTree": "cf386d2d211f419dc49e6138d72d4489c7643ca3"
+    },
+    {
+      "mode": "100644",
+      "blob": "7996c9c2d1c088421c4cab5ecb2950e3d575c534",
+      "sourcePath": "app/templates/admin/annotations.html",
+      "targetPath": "server-ui/templates/admin/annotations.html",
+      "sourceRepository": "lizhengyi3003/linlang-vision-backend",
+      "sourceCommit": "8096e2e84021280e2b1f937f81a784315d0ecf9e",
+      "bytes": 5076,
+      "sha256": "7e435263248e38f664a9187cb00b8ab1d611ab639a67e73ab948ed7f66d2c101",
+      "initialTrainingSource": {
+        "repository": "training",
+        "commit": "e7fc07cc7795b5464ea2d43d340ee2a50d637899",
+        "blob": "5feb2e1a2a867af53cde4e74ebcce7d1d7422085",
+        "bytes": 4431,
+        "sha256": "37e6425468abee5f922d94375c29f981f6efb1d87076e81568aabe53a6d8e9d1"
+      },
+      "sourceTree": "cf386d2d211f419dc49e6138d72d4489c7643ca3"
+    },
+    {
+      "mode": "100644",
+      "blob": "bf6a171bacdd133d51583a4f10cf816911bd9077",
+      "sourcePath": "app/templates/admin/base_admin.html",
+      "targetPath": "server-ui/templates/admin/base_admin.html",
+      "sourceRepository": "lizhengyi3003/linlang-vision-backend",
+      "sourceCommit": "8096e2e84021280e2b1f937f81a784315d0ecf9e",
+      "bytes": 6699,
+      "sha256": "105421433783e4bc47fbd86e673a56c11fdd24df0d58b800eb478ce1fe421e1a",
+      "initialTrainingSource": {
+        "repository": "training",
+        "commit": "e7fc07cc7795b5464ea2d43d340ee2a50d637899",
+        "blob": "c94f9fbbca19bab4981776fd785792cfdcb5729a",
+        "bytes": 3070,
+        "sha256": "2c838be815d77b6022cf5f807c0656e8f35ddbddffa1b5ccad9bacb21609074c"
+      },
+      "sourceTree": "cf386d2d211f419dc49e6138d72d4489c7643ca3"
+    },
+    {
+      "mode": "100644",
+      "blob": "ced73395da5c75dcd15a14e9541def17515a45d1",
+      "sourcePath": "app/templates/admin/chat_audit.html",
+      "targetPath": "server-ui/templates/admin/chat_audit.html",
+      "sourceRepository": "lizhengyi3003/linlang-vision-backend",
+      "sourceCommit": "8096e2e84021280e2b1f937f81a784315d0ecf9e",
+      "bytes": 2529,
+      "sha256": "ad0c39b3b88fc76e2a9c4392eb22f57c7c1e9429c82907f52d34d555454f643b",
+      "initialTrainingSource": {
+        "repository": "training",
+        "commit": "e7fc07cc7795b5464ea2d43d340ee2a50d637899",
+        "blob": "af8b9d6e73dd7bc5e49eb239ebc4afda702c53fd",
+        "bytes": 2481,
+        "sha256": "b85c0f7cde7d9561539224fd279b7fd2c1d27962942294ea419e2c28275f4c35"
+      },
+      "sourceTree": "cf386d2d211f419dc49e6138d72d4489c7643ca3"
+    },
+    {
+      "mode": "100644",
+      "blob": "7bf4628bb36d9f20abed9cb17a096fea712dc0b0",
+      "sourcePath": "app/templates/admin/llm_config.html",
+      "targetPath": "server-ui/templates/admin/llm_config.html",
+      "sourceRepository": "lizhengyi3003/linlang-vision-backend",
+      "sourceCommit": "8096e2e84021280e2b1f937f81a784315d0ecf9e",
+      "bytes": 2058,
+      "sha256": "f939c523be568195c64f29d9edc2aa2c9325e142e06c80ebc83d2ba3c14f52d0",
+      "initialTrainingSource": {
+        "repository": "training",
+        "commit": "e7fc07cc7795b5464ea2d43d340ee2a50d637899",
+        "blob": "f24cea2ef8290012648e2c317d88bb59757b078d",
+        "bytes": 2034,
+        "sha256": "5cdb5635af5934624c008bf4d0c92d18dbc1d6d29de7103a8980eca6f3e27c25"
+      },
+      "sourceTree": "cf386d2d211f419dc49e6138d72d4489c7643ca3"
+    },
+    {
+      "mode": "100644",
+      "blob": "63a06e9095e4e0495859584c93e08888bcb5e264",
+      "sourcePath": "app/templates/admin/overview.html",
+      "targetPath": "server-ui/templates/admin/overview.html",
+      "sourceRepository": "lizhengyi3003/linlang-vision-backend",
+      "sourceCommit": "8096e2e84021280e2b1f937f81a784315d0ecf9e",
+      "bytes": 4214,
+      "sha256": "ac334f452573474dcccfe1cd7db6302f328576422af4ad0779686a00a0bf3af2",
+      "initialTrainingSource": {
+        "repository": "training",
+        "commit": "e7fc07cc7795b5464ea2d43d340ee2a50d637899",
+        "blob": "fafd57d02fd6f9a0002cb18016ac485b92efb050",
+        "bytes": 4166,
+        "sha256": "3810b761e29cc403657a506ac7cb82c18daab0535210185e93ce0417e9250e3e"
+      },
+      "sourceTree": "cf386d2d211f419dc49e6138d72d4489c7643ca3"
+    },
+    {
+      "mode": "100644",
+      "blob": "477868bf69c2419d0f9c18ced33e52652904b90d",
+      "sourcePath": "app/templates/admin/users.html",
+      "targetPath": "server-ui/templates/admin/users.html",
+      "sourceRepository": "lizhengyi3003/linlang-vision-backend",
+      "sourceCommit": "8096e2e84021280e2b1f937f81a784315d0ecf9e",
+      "bytes": 3894,
+      "sha256": "0c9b958b95efab472e0df6d3b0f43de34c00bf4d512ad45a6f580d5046238a71",
+      "initialTrainingSource": {
+        "repository": "training",
+        "commit": "e7fc07cc7795b5464ea2d43d340ee2a50d637899",
+        "blob": "0546ea3e28fa174df52274cb459af79313f74457",
+        "bytes": 3798,
+        "sha256": "baadbdd3d78a0addb43e45bb8da3a8ff80b99cc375e7f5ae2b8d83759a8ad443"
+      },
+      "sourceTree": "cf386d2d211f419dc49e6138d72d4489c7643ca3"
+    },
+    {
+      "mode": "100644",
+      "blob": "72ed4de5a3d7f7bee46b3a4efa9ec60175a1294f",
+      "sourcePath": "app/templates/base.html",
+      "targetPath": "server-ui/templates/base.html",
+      "sourceRepository": "lizhengyi3003/linlang-vision-backend",
+      "sourceCommit": "8096e2e84021280e2b1f937f81a784315d0ecf9e",
+      "bytes": 5236,
+      "sha256": "58ef83ce0248089946d7deaba9c36cdb62d088b5899e23bdecf9e0845293f806",
+      "initialTrainingSource": {
+        "repository": "training",
+        "commit": "e7fc07cc7795b5464ea2d43d340ee2a50d637899",
+        "blob": "0d91ffae7308f2ac10637c40b855da51f8627440",
+        "bytes": 2330,
+        "sha256": "75ea9deaf6cb59264a54f2d255c213773e165ce3f0f5873d552b4c2a9425dcc4"
+      },
+      "sourceTree": "cf386d2d211f419dc49e6138d72d4489c7643ca3"
+    },
+    {
+      "mode": "100644",
+      "blob": "3065ae9134f5b3b4567c22bac23513ebcae16e5b",
+      "sourcePath": "app/templates/big_screen.html",
+      "targetPath": "server-ui/templates/big_screen.html",
+      "sourceRepository": "lizhengyi3003/linlang-vision-backend",
+      "sourceCommit": "8096e2e84021280e2b1f937f81a784315d0ecf9e",
+      "bytes": 7459,
+      "sha256": "2b1b02b21e387f10693008c91687194fd6a1c18b0945817656065aa921b59e33",
+      "initialTrainingSource": {
+        "repository": "training",
+        "commit": "e7fc07cc7795b5464ea2d43d340ee2a50d637899",
+        "blob": "e544296697f42c45c742b7753cad854f22e6437a",
+        "bytes": 7435,
+        "sha256": "0f8e9180c2389c843e96e4ede0a87abc773bb9867e28d7cea30305bce0aa1e36"
+      },
+      "sourceTree": "cf386d2d211f419dc49e6138d72d4489c7643ca3"
+    },
+    {
+      "mode": "100644",
+      "blob": "984a3091877276a03346f903a779520e354b1965",
+      "sourcePath": "app/templates/index.html",
+      "targetPath": "server-ui/templates/index.html",
+      "sourceRepository": "lizhengyi3003/linlang-vision-backend",
+      "sourceCommit": "0fbfa137dd3dc2d0081ea9d043f1f1794b8f1360",
+      "bytes": 25558,
+      "sha256": "766011e5d7b61704bb5d09936ac08e00d65da446df31ebb4a7ac8fa5434fe138",
+      "initialTrainingSource": {
+        "repository": "training",
+        "commit": "e7fc07cc7795b5464ea2d43d340ee2a50d637899",
+        "blob": "7d4f86d34ce32a3bd2eaa6d3f6f9d82d4b161956",
+        "bytes": 21195,
+        "sha256": "bc8d8c558f8b07bbb4e11ffcf89e093ea75f5d8f766e9d80ee299e859c162b67"
+      },
+      "sourceTree": "cf386d2d211f419dc49e6138d72d4489c7643ca3"
+    },
+    {
+      "mode": "100644",
+      "blob": "8bf4348bf3748ee5e59d0e22b94993954bea1d7b",
+      "sourcePath": "app/templates/login.html",
+      "targetPath": "server-ui/templates/login.html",
+      "sourceRepository": "lizhengyi3003/linlang-vision-backend",
+      "sourceCommit": "8096e2e84021280e2b1f937f81a784315d0ecf9e",
+      "bytes": 3804,
+      "sha256": "268997feb682f3c2432f138645fafa8c5e7cc9443467fc447107b5e4f165c90d",
+      "initialTrainingSource": {
+        "repository": "training",
+        "commit": "e7fc07cc7795b5464ea2d43d340ee2a50d637899",
+        "blob": "78920917813936abd6037742067c05fc5a69cacc",
+        "bytes": 2668,
+        "sha256": "d99312653b1245a3b548c02103c11dc3aeb65241684ba2f979065010a9c2de40"
+      },
+      "sourceTree": "cf386d2d211f419dc49e6138d72d4489c7643ca3"
+    }
+  ],
+  "finalBackendSource": {
+    "repository": "lizhengyi3003/linlang-vision-backend",
+    "commit": "0fbfa137dd3dc2d0081ea9d043f1f1794b8f1360",
+    "tree": "f31a5a07094972267d656b0331e4bb132939a53c",
+    "parents": [
+      "8096e2e84021280e2b1f937f81a784315d0ecf9e"
+    ],
+    "branch": "main",
+    "sourceKind": "hosted-main",
+    "baseCommit": "8096e2e84021280e2b1f937f81a784315d0ecf9e",
+    "hostedCi": {
+      "run": 50874731889,
+      "attempt": 1,
+      "checkJob": 157030517038,
+      "packJob": 157031271034,
+      "backendArtifact": {
+        "id": 17468733926,
+        "name": "backend-0fbfa137dd3dc2d0081ea9d043f1f1794b8f1360-50874731889-1",
+        "digest": "sha256:c5cf5c6a718bcd23f12988bd479d722c8f61688acdfd45b121b603683b0cfc40",
+        "sizeBytes": 130543
+      },
+      "appArtifact": {
+        "id": 17469617441,
+        "name": "app-0fbfa137dd3dc2d0081ea9d043f1f1794b8f1360-50874731889-1",
+        "digest": "sha256:1b2ebabf35c0900c4de10258a3add76add59f4d6c8f1a6d170d0e8eb064bf00c",
+        "sizeBytes": 153745
+      }
+    },
+    "hostedCiStatus": "success"
+  },
+  "checks": {
+    "finalSourceCommit": "8096e2e84021280e2b1f937f81a784315d0ecf9e",
+    "finalMirrorBlobMatches": 17,
+    "finalChangedFilesMirrored": 1,
+    "provenanceUpdatedToFinalBackendMain": true,
+    "provenanceParentCorrected": true,
+    "pendingWorkingTreeChanges": 2,
+    "finalSourceTree": "cf386d2d211f419dc49e6138d72d4489c7643ca3",
+    "provenanceUpdatedToCommittedFeatureSource": false
+  },
+  "initialTrainingSource": {
+    "commit": "e7fc07cc7795b5464ea2d43d340ee2a50d637899",
+    "paths": {
+      "app/static/": "server-ui/static/",
+      "app/templates/": "server-ui/templates/"
+    }
+  },
+  "workingTreeProvenance": {
+    "repository": "lizhengyi3003/linlang-vision-backend",
+    "baseCommit": "7931b00dc57bf36ec7e5ba8f1f11fad31c5ec371",
+    "sourceCommit": "e57f8c0df15650fdf1f4ef425f8635e1aa076774",
+    "sourceTree": "6b6120f5a07c66afce05de64c53a2fe95494ffc5",
+    "status": "superseded-by-hosted-main",
+    "sourcePaths": [
+      "app/templates/index.html",
+      "app/static/js/workbench.js",
+      "tests/test_app_public.mjs"
+    ],
+    "commit": "e57f8c0df15650fdf1f4ef425f8635e1aa076774",
+    "note": "Historical local feature provenance retained for audit; final mirrored UI source is the hosted backend main commit recorded in finalBackendSource.",
+    "supersededBy": "2abfd34520a7817674c32861b0052da157674587"
+  },
+  "historicalBackendMain": {
+    "repository": "lizhengyi3003/linlang-vision-backend",
+    "commit": "867f8e1ba6470fd79ff5e2ab176c2fb8cbbcabea",
+    "tree": "7e90a768628f4f7141c23aeb95ee7f382dfedf6d",
+    "hostedCi": {
+      "run": 48720775126,
+      "checkJob": 149766372748,
+      "packJob": 149766878879,
+      "appArtifact": "app-867f8e1ba6470fd79ff5e2ab176c2fb8cbbcabea-48720775126-1",
+      "appArtifactId": 16490556305,
+      "appArtifactDigest": "sha256:b01ff8bd202dd19242edc8ef19619458c3e1ba1468d53876e657178d2fb0f466",
+      "backendArtifactId": 16490730456,
+      "backendArtifactDigest": "sha256:0be706e56418ddcd18e24b6c28b23864beb64f8714f5a839303c5dad0c280e35"
+    },
+    "parents": [
+      "6563af916f166f524cdb518df772b14a202dc352",
+      "1504cf8200378dbebcd2f8f5d3d668cfec999148"
+    ],
+    "featureParent": "6022853df22ade299ecaf8b94977db56aa04f3b6",
+    "sourceKind": "historical-main",
+    "retainedBecause": "Hosted CI and artifact evidence belongs to backend main 867f8e1, not to the local feature commit below."
+  }
+}

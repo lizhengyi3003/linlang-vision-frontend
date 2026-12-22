@@ -1,6 +1,9 @@
 export const MAX_REQUEST_BYTES = 64 * 1024 * 1024;
+const MAX_HEALTH_BYTES = 4096;
+const SERVER_RENDERED_PROFILE = 'server-rendered';
 const MODEL_STATES = new Set(['ready', 'loading', 'error']);
 const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 export function namespace(path, name) {
   return path === `/${name}` || path.startsWith(`/${name}/`);
@@ -29,7 +32,7 @@ export function originHeaders(request, env) {
     if (lower === 'host' || lower === 'forwarded' || lower.startsWith('x-forwarded-') || lower.startsWith('cf-access-') || lower === 'proxy-authorization') headers.delete(name);
   }
   const cookie = (headers.get('Cookie') || '').split(';').map(item => item.trim())
-    .filter(item => item.startsWith('port_session=')).join('; ');
+    .filter(item => /^(?:port_session|smuggling_session)=/.test(item)).join('; ');
   cookie ? headers.set('Cookie', cookie) : headers.delete('Cookie');
   headers.set('CF-Access-Client-Id', env.CF_ACCESS_CLIENT_ID);
   headers.set('CF-Access-Client-Secret', env.CF_ACCESS_CLIENT_SECRET);
@@ -44,13 +47,13 @@ export function responseHeaders(response) {
   const headers = secureHeaders(response.headers);
   headers.delete('Set-Cookie');
   for (const cookie of cookies) {
-    if (!/^port_session=/i.test(cookie) || /;\s*domain=/i.test(cookie)) continue;
+    if (!/^(?:port_session|smuggling_session)=/i.test(cookie) || /;\s*domain=/i.test(cookie)) continue;
     headers.append('Set-Cookie', /;\s*secure(?:;|$)/i.test(cookie) ? cookie : `${cookie}; Secure`);
   }
   return headers;
 }
 
-async function readHealth(response) {
+async function readBoundedHealthJson(response) {
   if (!response.ok || !response.headers.get('Content-Type')?.includes('application/json')) throw new Error('health_unavailable');
   const reader = response.body.getReader();
   let text = '', count = 0;
@@ -58,11 +61,29 @@ async function readHealth(response) {
   try {
     while (true) {
       const {done, value} = await reader.read(); if (done) break;
-      count += value.byteLength; if (count > 4096) throw new Error('health_invalid');
+      count += value.byteLength; if (count > MAX_HEALTH_BYTES) throw new Error('health_invalid');
       text += decoder.decode(value, {stream: true});
     }
   } finally { await reader.cancel().catch(() => {}); }
-  const data = JSON.parse(text + decoder.decode());
+  return JSON.parse(text + decoder.decode());
+}
+
+function publicModelState(ready) {
+  return ready === true ? 'ready' : ready === false ? 'error' : 'unknown';
+}
+
+async function readHealth(response, serverRendered) {
+  const data = await readBoundedHealthJson(response);
+  if (serverRendered) {
+    return {
+      api: data.status === 'ok' ? 'ready' : typeof data.status === 'string' ? 'unavailable' : 'unknown',
+      models: {
+        face: publicModelState(data.models?.yunet?.ready),
+        object: publicModelState(data.models?.modes?.static_image?.ready),
+      },
+      camera: ['online', 'offline'].includes(data.camera) ? data.camera : 'unknown',
+    };
+  }
   if (data.api !== 'ready' || !data.models) throw new Error('health_invalid');
   return {
     api: 'ready',
@@ -71,9 +92,48 @@ async function readHealth(response) {
   };
 }
 
+function isServerRenderedProfile(env) {
+  return env.ORIGIN_APP_PROFILE === SERVER_RENDERED_PROFILE;
+}
+
+function isServerRenderedPath(path) {
+  return path === '/' || path === '/login' || namespace(path, 'admin')
+    || path === '/big-screen' || namespace(path, 'static');
+}
+
+function hasSafeNonceCsp(value) {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 8192) return false;
+  const directives = new Map();
+  for (const raw of value.split(';')) {
+    const parts = raw.trim().split(/\s+/).filter(Boolean);
+    if (!parts.length) continue;
+    const name = parts.shift().toLowerCase();
+    if (!/^[a-z-]+$/.test(name) || directives.has(name)) return false;
+    directives.set(name, parts.map(item => item.toLowerCase()));
+  }
+  for (const name of ['script-src', 'script-src-elem', 'script-src-attr']) {
+    const sources = directives.get(name) || [];
+    if (sources.some(source => source === "'unsafe-inline'" || source === "'unsafe-eval'")) return false;
+  }
+  const effective = directives.get('script-src-elem') || directives.get('script-src') || directives.get('default-src') || [];
+  return effective.some(source => /^'nonce-[a-z0-9+/_=-]{16,128}'$/i.test(source));
+}
+
+function safeSameOriginRedirect(response, env) {
+  if (!REDIRECT_STATUSES.has(response.status)) return false;
+  const location = response.headers.get('Location');
+  if (!location || location.length > 2048 || /[\u0000-\u001f\u007f]/.test(location)) return false;
+  try {
+    const target = new URL(location, env.PUBLIC_ORIGIN);
+    const origin = new URL(env.PUBLIC_ORIGIN);
+    return target.origin === origin.origin && target.username === '' && target.password === '';
+  } catch { return false; }
+}
+
 async function status(request, env) {
   const cache = caches.default;
-  const key = new Request(`${env.PUBLIC_ORIGIN}/_service/.edge-health-v1`);
+  const serverRendered = isServerRenderedProfile(env);
+  const key = new Request(`${env.PUBLIC_ORIGIN}/_service/.edge-health-v1${serverRendered ? '-server-rendered' : ''}`);
   let data;
   const cached = await cache.match(key);
   if (cached) data = await cached.json();
@@ -82,10 +142,11 @@ async function status(request, env) {
     try {
       const headers = originHeaders(new Request(request.url), env);
       headers.delete('Cookie'); headers.delete('Origin');
-      const response = await fetch(`${env.ORIGIN_URL}/_internal/health`, {
+      const healthPath = serverRendered ? '/api/health' : '/_internal/health';
+      const response = await fetch(`${env.ORIGIN_URL}${healthPath}`, {
         headers, redirect: 'manual', signal: AbortSignal.timeout(2000), cache: 'no-store',
       });
-      data = {site: 'online', home: 'reachable', ...await readHealth(response), checked_at: now};
+      data = {site: 'online', home: 'reachable', ...await readHealth(response, serverRendered), checked_at: now};
     } catch {
       data = {site: 'online', home: 'unreachable', api: 'unavailable',
         models: {face: 'unknown', object: 'unknown'}, camera: 'unknown', checked_at: now};
@@ -103,6 +164,10 @@ async function status(request, env) {
 }
 
 async function proxy(request, env, path) {
+  const serverRendered = isServerRenderedProfile(env) && isServerRenderedPath(path);
+  if (serverRendered && request.method !== 'GET' && request.method !== 'HEAD') {
+    return failure('METHOD_NOT_ALLOWED', '页面和静态资源仅支持 GET 或 HEAD', 405);
+  }
   const websocket = request.headers.get('Upgrade')?.toLowerCase() === 'websocket';
   if ((WRITE_METHODS.has(request.method) || websocket) && request.headers.get('Origin') !== env.PUBLIC_ORIGIN) {
     return failure('INVALID_ORIGIN', '请求来源无效', 403);
@@ -138,7 +203,9 @@ async function proxy(request, env, path) {
       redirect: 'manual', signal: controller.signal, cache: 'no-store', duplex: 'half',
     });
     const type = response.headers.get('Content-Type') || '';
-    if ((response.status === 401 || response.status === 403 || response.status >= 300 && response.status < 400) && !type.includes('application/json')) {
+    const safePageRedirect = serverRendered && safeSameOriginRedirect(response, env);
+    const unsafeServerRedirect = serverRendered && response.status >= 300 && response.status < 400 && !safePageRedirect;
+    if (unsafeServerRedirect || ((response.status === 401 || response.status === 403 || response.status >= 300 && response.status < 400 && !safePageRedirect) && !type.includes('application/json'))) {
       await response.body?.cancel();
       return failure('ORIGIN_AUTH_ERROR', '后端入口暂时无法通过验证，请稍后重试');
     }
@@ -147,6 +214,20 @@ async function proxy(request, env, path) {
       return failure('HOME_UNAVAILABLE', 'HOME 服务当前不可达，网站静态页面仍可使用');
     }
     const headers = responseHeaders(response);
+    if (serverRendered) {
+      const release = env.FRONTEND_RELEASE;
+      if (typeof release !== 'string' || !/^[a-f0-9]{40}$/.test(release)) {
+        await response.body?.cancel();
+        return failure('ORIGIN_RELEASE_UNAVAILABLE', '页面版本标记不可用');
+      }
+      if (type.toLowerCase().includes('text/html') && !safePageRedirect
+          && !hasSafeNonceCsp(headers.get('Content-Security-Policy'))) {
+        await response.body?.cancel();
+        return failure('ORIGIN_CSP_UNAVAILABLE', '页面安全策略不可用', 502);
+      }
+      headers.set('X-Class-Release', release);
+      headers.set('X-Class-App-Profile', SERVER_RENDERED_PROFILE);
+    }
     if (response.status === 101 && response.webSocket) {
       return new Response(null, {status: 101, webSocket: response.webSocket, headers});
     }
@@ -175,6 +256,7 @@ export default {
     }
     if (namespace(path, '_service')) return failure('NOT_FOUND', '没有此服务端点', 404);
     if (namespace(path, 'api') || namespace(path, 'ws')) return proxy(request, env, path);
+    if (isServerRenderedProfile(env) && isServerRenderedPath(path)) return proxy(request, env, path);
     return failure('NOT_FOUND', '没有此页面或资源', 404);
   },
 };
