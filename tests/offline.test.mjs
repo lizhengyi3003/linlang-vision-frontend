@@ -1190,6 +1190,39 @@ test('real Records template shows unclassified legacy data, classification filte
   } finally {env.restore();}
 });
 
+test('Records explains template rebuild is unavailable while preserving photo deletion and history', async () => {
+  const dictionaries = classificationDictionaries();
+  const record = {...classificationRecord('template-unavailable'), active_revision: 4};
+  const photo = {id: 'photo-1', filename: 'reference.jpg', created_at: 1000};
+  const detail = {...record, photos: [photo], jobs: [{id: 'job-1', mode: 'face', revision: 4, state: 'published', error: null,
+    progress: 1, total: 1, issues: {}, created_at: 1000}], photo_limit: 500, batch_limit: 5};
+  const env = environment((path, init) => {
+    if (path.endsWith('/photos/photo-1') && init.method === 'DELETE') return json({deleted: true});
+    return classificationResponse(path, init, dictionaries, [record]);
+  });
+  let mounted;
+  try {
+    const loaded = await modules(); authorize(loaded.api);
+    const Records = await loaded.component('Records.vue', true, `detail.value = ${JSON.stringify(detail)}; selected.value = detail.value.id; listLoaded.value = true; listStale.value = false; detailStale.value = false; mode.value = 'edit'; form.value = newSubjectDraft(detail.value); form.value.mode = 'object'`);
+    const html = await renderToString(Vue.createSSRApp(Records, {editable: true}));
+    assert.match(html, /模板重建暂不可用，当前仅支持参考照片管理，照片不会自动生成识别模板。/);
+    assert.match(html, /模板状态<\/span><b>暂不可用/);
+    assert.match(html, /保存后只会修改档案识别模式，参考照片不会自动生成识别模板。/);
+    assert.match(html, /历史模板任务/); assert.match(html, /已发布/);
+    assert.doesNotMatch(html, /重新构建|生效模板|待构建/);
+    assert.equal(env.calls.filter(call => call.path.includes('/rebuild')).length, 0, 'view does not issue the unsupported rebuild request');
+    const source = readFileSync(resolve(root, 'src/Records.vue'), 'utf8');
+    assert.doesNotMatch(source, /\/rebuild/);
+
+    mounted = mount(await loaded.component('Records.vue'), {editable: true}); await flush();
+    mounted.state.selected = record.id;
+    mounted.state.remove(photo); await flush();
+    assert.ok(env.calls.some(call => call.path === '/api/subjects/template-unavailable/photos/photo-1' && call.init.method === 'DELETE'),
+      'reference photo deletion remains connected to its existing API');
+    assert.equal(env.calls.filter(call => call.path.includes('/rebuild')).length, 0);
+  } finally {mounted?.unmount(); env.restore();}
+});
+
 test('review P2 initial slow list cannot hide a confirmed new record or supply its post-write snapshot', async () => {
   const dictionaries = classificationDictionaries(), a = classificationRecord('subject-a'), c = classificationRecord('subject-c'), old = deferred(); let mounted, reads = 0;
   const env = environment((path, init) => {

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { ContactRound, ImagePlus, Plus, RefreshCw, ScanFace, Search, Trash2, X } from 'lucide-vue-next'
+import { ContactRound, ImagePlus, Plus, ScanFace, Search, Trash2, X } from 'lucide-vue-next'
 import { api as baseApi, businessReady, connection, ensureAvailable, errorText, formatTime, json, modeLabels, RequestScope, uploadBatches } from './api'
 import type { ApiOptions } from './api'
 import type { RecognitionMode, SubjectRecord } from './api'
@@ -203,7 +203,7 @@ function upload(event: Event) {
 }
 
 function remove(photo: Photo) {
-  if (!window.confirm('删除这张登记照会暂停当前模板，并按剩余照片重建。确定删除？')) return
+  if (!window.confirm('删除这张参考照片？照片删除后不会自动生成或重建识别模板。')) return
   const id = selected.value
   void action(async () => {
     await api('/api/subjects/' + id + '/photos/' + photo.id, { method: 'DELETE' })
@@ -214,7 +214,7 @@ function remove(photo: Photo) {
 function removeRecord() {
   const current = detail.value
   if (!current || !window.confirm(
-    `确定删除档案“${current.label}”（${current.code}）及其参考图片和模板？历史告警记录会保留。`,
+    `确定删除档案“${current.label}”（${current.code}）及其参考照片？历史告警记录会保留。`,
   )) return
   void action(async () => {
     await api('/api/subjects/' + current.id, { method: 'DELETE' })
@@ -222,14 +222,6 @@ function removeRecord() {
     detail.value = null
     await readAll()
     if (rows.value[0]) await open(rows.value[0].id)
-  })
-}
-
-function rebuild() {
-  const id = selected.value
-  void action(async () => {
-    await api('/api/subjects/' + id + '/rebuild', { method: 'POST' })
-    if (selected.value === id) await open(id)
   })
 }
 
@@ -255,7 +247,7 @@ onBeforeUnmount(() => { scope.cancel(); listGeneration += 1; invalidateListRead(
 
 <template>
   <div class="page-head">
-    <div><h1>识别档案</h1><p>管理人脸和物体参考图片及生效模板。</p></div>
+    <div><h1>识别档案</h1><p>管理人脸和物体识别档案及参考图片。</p></div>
     <div class="record-actions">
       <button v-if="editable && canManageDictionaries" class="button" type="button" :disabled="!businessReady" @click="dictionaryOpen = true">维护分类字典</button>
       <button v-if="editable" class="button primary" type="button" @click="edit()"><Plus :size="17" />新建档案</button>
@@ -283,7 +275,7 @@ onBeforeUnmount(() => { scope.cancel(); listGeneration += 1; invalidateListRead(
         @click="choose(row.id)">
         <span class="avatar"><ContactRound :size="17" /></span>
         <span class="record-name"><b>{{ row.label }}</b><small>{{ row.code }} · {{ modeLabels[row.mode] }}</small><small v-if="row.mode === 'face'" class="record-classification">{{ personnelSummary(row) }}</small></span>
-        <span class="status-dot" :class="{ green: row.enabled && row.active_revision }" :title="row.enabled ? '档案启用' : '档案停用'"></span>
+        <span class="status-dot" :class="{ green: row.enabled }" :title="row.enabled ? '档案启用' : '档案停用'"></span>
       </button>
     </section>
     <section v-if="detail" class="card record-detail">
@@ -298,7 +290,7 @@ onBeforeUnmount(() => { scope.cancel(); listGeneration += 1; invalidateListRead(
         <div class="record-summary">
           <div><span>档案状态</span><b :class="detail.enabled ? 'positive' : 'dim'">{{ detail.enabled ? '启用' : '已停用' }}</b></div>
           <div><span>识别模式</span><b>{{ modeLabels[detail.mode] }}</b></div>
-          <div><span>生效模板</span><b>{{ detail.active_revision ? 'V' + detail.active_revision : '待构建' }}</b></div>
+          <div><span>模板状态</span><b>暂不可用</b></div>
           <div><span>更新于</span><b>{{ formatTime(detail.updated_at) }}</b></div>
         </div>
         <div v-if="detail.mode === 'face'" class="personnel-summary">
@@ -337,10 +329,9 @@ onBeforeUnmount(() => { scope.cancel(); listGeneration += 1; invalidateListRead(
           <span>{{ photoPage + 1 }} / {{ photoPages }} 页</span>
           <button class="button" type="button" :disabled="photoPage + 1 === photoPages" @click="photoPage++">下一页</button>
         </div>
-        <div class="subhead"><h3><ScanFace :size="16" />模板更新记录</h3>
-          <button v-if="editable" class="button" type="button" :disabled="busy || !detail.photos.length" @click="rebuild"><RefreshCw :size="15" />重新构建</button>
-        </div>
-        <p v-if="!detail.jobs.length" class="feedback">暂无模板任务。</p>
+        <div class="subhead"><h3><ScanFace :size="16" />历史模板任务</h3></div>
+        <p class="feedback">模板重建暂不可用，当前仅支持参考照片管理，照片不会自动生成识别模板。</p>
+        <p v-if="!detail.jobs.length" class="feedback">暂无历史模板任务。</p>
         <div v-else class="job-list">
           <div v-for="job in detail.jobs" :key="job.id" class="job">
             <div><b>V{{ job.revision }}</b><span>{{ modeLabels[job.mode] }}</span><span>{{ formatTime(job.created_at) }}</span>
@@ -364,7 +355,7 @@ onBeforeUnmount(() => { scope.cancel(); listGeneration += 1; invalidateListRead(
         <button type="button" class="icon-button" title="关闭" :disabled="busy" @click="mode = null"><X :size="19" /></button></div>
       <div class="modal-body">
         <SubjectFields v-model="form" :creating="mode === 'create'" :dictionaries="dictionaries.data.value" :dictionaries-ready="dictionaries.ready.value" :dictionary-error="dictionaries.error.value" :loading="dictionaries.loading.value" :disabled="busy" @retry="dictionaries.load(true)" />
-        <p v-if="mode === 'edit' && form.mode !== detail?.mode" class="dim">保存后会用已有图片重新构建所选模式的模板。</p>
+        <p v-if="mode === 'edit' && form.mode !== detail?.mode" class="dim">保存后只会修改档案识别模式，参考照片不会自动生成识别模板。</p>
         <p v-if="error" class="feedback error" role="alert">{{ error }}</p>
         <p v-if="writeConfirmation" class="feedback" role="status">{{ writeConfirmation }} <button class="text-button" type="button" @click="writeConfirmation = ''">关闭确认提示</button></p>
         <button class="button primary" :disabled="busy || (form.mode === 'face' && !dictionaries.ready.value)">保存档案</button>
