@@ -21,13 +21,13 @@
   "files": [
     {
       "mode": "100644",
-      "blob": "de13280866c0f75b94e12866cc349b84300d927e",
+      "blob": "dd2b984c64d47a245e13f2ae49afba7c5fa8f717",
       "sourcePath": "app/static/css/base.css",
       "targetPath": "server-ui/static/css/base.css",
       "sourceRepository": "lizhengyi3003/linlang-vision-backend",
-      "sourceCommit": "8096e2e84021280e2b1f937f81a784315d0ecf9e",
-      "bytes": 26553,
-      "sha256": "f27fad519686e8c60cc09100e170e87be6fdfc48b25e63c7833f98330575f8c1",
+      "sourceCommit": "0fbfa137dd3dc2d0081ea9d043f1f1794b8f1360",
+      "bytes": 28341,
+      "sha256": "8cd154de774bb03d83778d848796706af751169f3278bd2512b2937175ddfb16",
       "initialTrainingSource": {
         "repository": "training",
         "commit": "e7fc07cc7795b5464ea2d43d340ee2a50d637899",
@@ -291,13 +291,13 @@
     },
     {
       "mode": "100644",
-      "blob": "86aaef678dd373583923ef28e2d2a5316c28ef50",
+      "blob": "984a3091877276a03346f903a779520e354b1965",
       "sourcePath": "app/templates/index.html",
       "targetPath": "server-ui/templates/index.html",
       "sourceRepository": "lizhengyi3003/linlang-vision-backend",
-      "sourceCommit": "8096e2e84021280e2b1f937f81a784315d0ecf9e",
-      "bytes": 25313,
-      "sha256": "77396c56c9ebee7b79b4736ba04324e7a0446572a68da5104abee815431a99e9",
+      "sourceCommit": "0fbfa137dd3dc2d0081ea9d043f1f1794b8f1360",
+      "bytes": 25558,
+      "sha256": "766011e5d7b61704bb5d09936ac08e00d65da446df31ebb4a7ac8fa5434fe138",
       "initialTrainingSource": {
         "repository": "training",
         "commit": "e7fc07cc7795b5464ea2d43d340ee2a50d637899",
@@ -328,30 +328,30 @@
   ],
   "finalBackendSource": {
     "repository": "lizhengyi3003/linlang-vision-backend",
-    "commit": "8096e2e84021280e2b1f937f81a784315d0ecf9e",
-    "tree": "cf386d2d211f419dc49e6138d72d4489c7643ca3",
+    "commit": "0fbfa137dd3dc2d0081ea9d043f1f1794b8f1360",
+    "tree": "f31a5a07094972267d656b0331e4bb132939a53c",
     "parents": [
-      "2abfd34520a7817674c32861b0052da157674587"
+      "8096e2e84021280e2b1f937f81a784315d0ecf9e"
     ],
     "branch": "main",
     "sourceKind": "hosted-main",
-    "baseCommit": "2abfd34520a7817674c32861b0052da157674587",
+    "baseCommit": "8096e2e84021280e2b1f937f81a784315d0ecf9e",
     "hostedCi": {
-      "run": 50208124110,
+      "run": 50874731889,
       "attempt": 1,
-      "checkJob": 154845595924,
-      "packJob": 154846245041,
+      "checkJob": 157030517038,
+      "packJob": 157031271034,
       "backendArtifact": {
-        "id": 17187434293,
-        "name": "backend-8096e2e84021280e2b1f937f81a784315d0ecf9e-50208124110-1",
-        "digest": "sha256:7066540f6c9409f234ff24513384c1e6fc4506fc1fedd084b4ffef48651cbf23",
-        "sizeBytes": 130541
+        "id": 17468733926,
+        "name": "backend-0fbfa137dd3dc2d0081ea9d043f1f1794b8f1360-50874731889-1",
+        "digest": "sha256:c5cf5c6a718bcd23f12988bd479d722c8f61688acdfd45b121b603683b0cfc40",
+        "sizeBytes": 130543
       },
       "appArtifact": {
-        "id": 17186653337,
-        "name": "app-8096e2e84021280e2b1f937f81a784315d0ecf9e-50208124110-1",
-        "digest": "sha256:865612abba957ee97df438a253693b1a3f116d4b7d2887663db978f53415176c",
-        "sizeBytes": 153346
+        "id": 17469617441,
+        "name": "app-0fbfa137dd3dc2d0081ea9d043f1f1794b8f1360-50874731889-1",
+        "digest": "sha256:1b2ebabf35c0900c4de10258a3add76add59f4d6c8f1a6d170d0e8eb064bf00c",
+        "sizeBytes": 153745
       }
     },
     "hostedCiStatus": "success"
