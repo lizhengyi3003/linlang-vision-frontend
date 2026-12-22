@@ -322,6 +322,24 @@ test('live display tolerates missing scores and partial camera history without g
   } finally {env.restore();}
 });
 
+test('alert review sends the selected alert revision as its compare-and-swap expectation', async () => {
+  let selected;
+  const env = environment((path, init) => path.startsWith('/api/alerts/') && path.endsWith('/review')
+    ? json(selected = {...JSON.parse(init.body), id: 'alert-revision', revision: 8, state: JSON.parse(init.body).state}) : json([]));
+  let mounted;
+  try {
+    const loaded = await modules(); authorize(loaded.api);
+    mounted = mount(await loaded.component('Alerts.vue'), {counts: {pending: 1, confirmed: 0, dismissed: 0}, canReview: true});
+    mounted.state.chosen = {id: 'alert-revision', code: 'A-1', label: '合成候选', score: null, camera_id: 'fixture', revision: 7,
+      mode: 'unknown', state: 'pending', review_note: '', reviewed_at: null, created_at: 1000};
+    await mounted.state.review('confirmed'); await flush();
+    const request = env.calls.find(call => call.path === '/api/alerts/alert-revision/review');
+    assert.ok(request, 'review request reaches the selected alert endpoint');
+    assert.equal(request.init.method, 'PUT');
+    assert.deepEqual(JSON.parse(request.init.body), {state: 'confirmed', note: '', revision: 7});
+  } finally {mounted?.unmount(); env.restore();}
+});
+
 test('recovery waits for chained page GETs before one SSE, including changed permissions', async () => {
   let home = true, changed = false, immediate = false, finishList, finishDetail;
   const env = environment(path => {

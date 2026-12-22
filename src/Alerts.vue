@@ -48,7 +48,7 @@ async function review(state: string) {
   busy.value = true
   error.value = ''
   try {
-    chosen.value = await api<Alert>('/api/alerts/' + chosen.value.id + '/review', json('PUT', { state, note: note.value }))
+    chosen.value = await api<Alert>('/api/alerts/' + chosen.value.id + '/review', json('PUT', { state, note: note.value, revision: chosen.value.revision }))
     await load()
   } catch (err) { error.value = errorText(err) }
   finally { busy.value = false }
