@@ -340,6 +340,153 @@ test('alert review sends the selected alert revision as its compare-and-swap exp
   } finally {mounted?.unmount(); env.restore();}
 });
 
+const reviewRow = (id, changes = {}) => ({id, code: id, label: '合成告警', mode: 'unknown', state: 'pending',
+  revision: 7, review_note: '', created_at: 1000, ...changes});
+const reviewCounts = {pending: 2, confirmed: 0, dismissed: 0};
+const reviewed = (id, note = '') => reviewRow(id, {state: 'confirmed', revision: 8, review_note: note});
+
+async function reviewFixture(put) {
+  const env = environment((path, init) => init.method === 'PUT' ? put(path, JSON.parse(init.body)) : json([]));
+  const loaded = await modules(); authorize(loaded.api);
+  const Alerts = await loaded.component('Alerts.vue'), allowed = Vue.ref(true), child = Vue.ref();
+  const mounted = mount({setup: () => () => Vue.h(Alerts, {ref: child, counts: reviewCounts, canReview: allowed.value})});
+  await flush();
+  return {state: child.value.$.setupState, allowed, unmount: mounted.unmount,
+    puts: () => env.calls.filter(call => call.init.method === 'PUT'),
+    reads: () => env.calls.filter(call => call.path.startsWith('/api/alerts?')).length,
+    restore() {if (child.value) mounted.unmount(); env.restore();}};
+}
+
+test('alert review counts raw Unicode code points and rejects invalid notes without truncation or PUT', async () => {
+  const f = await reviewFixture((_path, body) => json(reviewed('a', body.note.trim())));
+  try {
+    const s = f.state;
+    s.select(reviewRow('a'));
+    for (const invalid of ['字'.repeat(501), '🌊'.repeat(500) + ' ', '甲\n乙', '甲\u0000乙', '甲\u001f乙', '甲\ud800']) {
+      s.note = invalid;
+      await s.review('confirmed');
+      assert.equal(f.puts().length, 0);
+      assert.equal(s.note, invalid);
+    }
+    const valid = '\n' + '🌊'.repeat(496) + '\t甲\n';
+    s.note = valid;
+    await s.review('confirmed');
+    assert.deepEqual(f.puts().map(call => JSON.parse(call.init.body)), [{state: 'confirmed', note: valid, revision: 7}]);
+    assert.equal(s.chosen.state, 'confirmed');
+    assert.equal(s.note, valid.trim());
+  } finally {f.restore();}
+});
+
+test('alert review renders actionable note errors and preserves the entire read-only historical note', async () => {
+  const env = environment(() => json([]));
+  try {
+    const loaded = await modules(); authorize(loaded.api);
+    async function render(note, state = 'pending') {
+      const row = reviewRow('a', {review_note: note, state});
+      const Alerts = await loaded.component('Alerts.vue', true, 'select(' + JSON.stringify(row) + ')');
+      return renderToString(Vue.createSSRApp(Alerts, {counts: reviewCounts, canReview: true}));
+    }
+    const long = '🌊'.repeat(501);
+    const full = await render('🌊'.repeat(500));
+    assert.match(full, /500 \/ 500/);
+    assert.doesNotMatch(full, /role="alert"/);
+    const invalid = await render(long);
+    assert.doesNotMatch(invalid, /maxlength=/i);
+    assert.match(invalid, /role="alert"[^>]*>[^<]*500/);
+    assert.match(invalid, new RegExp(long));
+    assert.match(await render('甲\n乙'), /role="alert"[^>]*>[^<]*换行/);
+    const history = await render(long, 'confirmed');
+    assert.match(history, /<textarea[^>]*disabled/);
+    assert.match(history, new RegExp(long));
+    assert.doesNotMatch(history, /role="alert"|确认候选/);
+  } finally {env.restore();}
+});
+
+test('alert review guards permission, pending state, valid revision and duplicate writes per alert', async () => {
+  const first = deferred(), second = deferred();
+  let hold = false;
+  const f = await reviewFixture(path => !hold ? json({}, 422) : path.endsWith('/a/review') ? first.promise : second.promise);
+  try {
+    const s = f.state;
+    for (const changes of [{revision: undefined}, {revision: 0}, {revision: 1.5}, {state: 'dismissed'}, {id: ''}]) {
+      s.select(reviewRow('a', changes)); await s.review('confirmed');
+    }
+    s.select(reviewRow('a')); await s.review('pending');
+    s.rows = [reviewed('a')]; await s.review('confirmed'); s.rows = [];
+    f.allowed.value = false; await flush();
+    s.select(reviewRow('a')); await s.review('confirmed');
+    assert.equal(f.puts().length, 0);
+    f.allowed.value = true; await flush(); hold = true;
+    s.select(reviewRow('a')); const a = s.review('confirmed');
+    void s.review('dismissed');
+    s.select(null); s.select(reviewRow('a')); void s.review('confirmed');
+    assert.equal(f.puts().length, 1);
+    s.select(reviewRow('b')); s.note = '乙的备注'; const b = s.review('dismissed');
+    first.resolve(json(reviewed('a'))); await a;
+    assert.equal(s.chosen.id, 'b'); assert.equal(s.note, '乙的备注'); assert.equal(s.busy, true);
+    assert.equal(f.reads(), 2, 'late success still refreshes the list');
+    second.resolve(json({...reviewed('b', '乙的备注'), state: 'dismissed'})); await b;
+    assert.equal(s.chosen.state, 'dismissed'); assert.equal(s.busy, false);
+    assert.equal(f.puts().length, 2); assert.equal(f.reads(), 3);
+  } finally {f.restore();}
+});
+
+test('alert review never reopens a closed dialog or replaces the draft or error of a reopened alert', async () => {
+  const first = deferred(), second = deferred(), third = deferred();
+  const pending = [first, second, third];
+  const f = await reviewFixture(() => pending.shift().promise);
+  try {
+    const s = f.state, a = reviewRow('a');
+    s.select(a); const closed = s.review('confirmed'); s.select(null);
+    first.resolve(json(reviewed('a'))); await closed;
+    assert.equal(s.chosen, null); assert.equal(f.reads(), 2);
+    const b = reviewRow('b');
+    s.select(b); const old = s.review('confirmed'); s.select(null); s.select(b);
+    second.resolve(json({detail: '旧窗口的失败'}, 409)); await old;
+    assert.equal(s.chosen.id, 'b'); assert.equal(s.note, ''); assert.equal(s.error, '', 'same row and draft, different dialog');
+    s.note = '新草稿';
+    const again = s.review('confirmed'); s.select(null); s.select(b); s.note = '保留本次输入';
+    third.resolve(json(reviewed('b', '新草稿'))); await again;
+    assert.equal(s.chosen.state, 'pending'); assert.equal(s.note, '保留本次输入'); assert.equal(f.reads(), 3);
+  } finally {f.restore();}
+});
+
+test('alert review list refresh cannot erase a newer dialog error, and a stale revision cannot replace the target', async () => {
+  const first = deferred();
+  const f = await reviewFixture(path => path.endsWith('/a/review') ? first.promise
+    : path.endsWith('/b/review') ? json({detail: '本次复核冲突'}, 409) : json(reviewed('c')));
+  try {
+    const s = f.state;
+    s.select(reviewRow('a')); const old = s.review('confirmed');
+    s.select(reviewRow('b')); await s.review('confirmed');
+    assert.equal(s.error, '本次复核冲突');
+    first.resolve(json(reviewed('a'))); await old;
+    assert.equal(s.error, '本次复核冲突'); assert.equal(s.chosen.id, 'b');
+    s.select(reviewRow('c')); const changed = s.review('confirmed');
+    s.chosen.revision = 9; await changed;
+    assert.equal(s.chosen.revision, 9); assert.equal(s.chosen.state, 'pending');
+  } finally {f.restore();}
+});
+
+test('alert review ignores a mismatched response and retired permission or component', async () => {
+  const late = deferred(), gone = deferred();
+  const f = await reviewFixture(path => path.endsWith('/a/review') ? json(reviewed('other'))
+    : path.endsWith('/b/review') ? late.promise : gone.promise);
+  try {
+    const s = f.state;
+    s.select(reviewRow('a')); await s.review('confirmed');
+    assert.equal(s.chosen.id, 'a'); assert.equal(s.chosen.state, 'pending'); assert.ok(s.error);
+    s.select(reviewRow('b')); const blocked = s.review('confirmed');
+    f.allowed.value = false; await flush(); f.allowed.value = true; await flush();
+    late.resolve(json(reviewed('b'))); await blocked;
+    assert.notEqual(s.chosen?.state, 'confirmed');
+    s.select(reviewRow('c')); const retired = s.review('confirmed');
+    const reads = f.reads(); f.unmount();
+    gone.resolve(json(reviewed('c'))); await retired;
+    assert.equal(f.reads(), reads); assert.notEqual(s.chosen?.state, 'confirmed');
+  } finally {f.restore();}
+});
+
 test('recovery waits for chained page GETs before one SSE, including changed permissions', async () => {
   let home = true, changed = false, immediate = false, finishList, finishDetail;
   const env = environment(path => {
