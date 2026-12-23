@@ -114,7 +114,7 @@ function environment(hash = '', pathname = '/') {
 }
 
 const renderer = Vue.createRenderer({
-  createElement:type => Object.assign(new EventTarget(), {type, tagName:type.toUpperCase(), props:{}, style:{}, children:[], parent:null, getRootNode:() => globalThis.document}), createText:text => ({text, children:[]}), createComment:comment => ({comment, children:[]}),
+  createElement:type => Object.assign(new EventTarget(), {type, tagName:type.toUpperCase(), props:{}, children:[], parent:null, getRootNode:() => globalThis.document}), createText:text => ({text, children:[]}), createComment:comment => ({comment, children:[]}),
   insert(node, parent, anchor) {if (node.parent) node.parent.children = node.parent.children.filter(child => child !== node); const index = anchor ? parent.children.indexOf(anchor) : -1; node.parent = parent; index < 0 ? parent.children.push(node) : parent.children.splice(index, 0, node);},
   remove(node) {if (node.parent) node.parent.children = node.parent.children.filter(child => child !== node); node.parent = null;},
   setText(node, text) {node.text = text;}, setElementText(node, text) {node.text = text; node.children = [];},
@@ -224,7 +224,7 @@ test('outage keeps the workspace and original component hidden, recovery verifie
     await t.state.recheck(); await flush();
     assert.ok(nodes(t.tree, node => node === original).length, 'draft-owning component remains mounted');
     const hidden = nodes(t.tree, node => node.props?.['data-business-content'] !== undefined)[0];
-    assert.equal(hidden.props.inert, true); assert.equal(hidden.props['aria-hidden'], true);
+    assert.equal(hidden.props.hidden, true); assert.equal(hidden.props.inert, true); assert.equal(hidden.props['aria-hidden'], true);
     assert.ok(nodes(t.tree, node => node.props?.['data-module-unavailable'] === 'records').length);
     assert.ok(nodes(t.tree, node => node.type === 'nav' && node.props['aria-label'] === '主菜单').length);
     assert.equal(t.env.events[0].closed, true);
@@ -237,7 +237,7 @@ test('outage keeps the workspace and original component hidden, recovery verifie
     assert.equal(hidden.props.inert, true, 'ready origin alone does not validate the session');
     assert.equal(t.api.driver.calls.filter(call => call.path === '/api/me').length, 2);
     me.resolve(actor()); await flush();
-    assert.equal(t.api.connection.auth, 'authenticated'); assert.equal(hidden.props.inert, false);
+    assert.equal(t.api.connection.auth, 'authenticated'); assert.equal(hidden.props.hidden, false); assert.equal(hidden.props.inert, false);
     assert.ok(nodes(t.tree, node => node === original).length);
     assert.equal(t.env.events.filter(event => !event.closed).length, 1);
   } finally {me.resolve(actor()); await t.close();}

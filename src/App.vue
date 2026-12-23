@@ -527,7 +527,7 @@ onBeforeUnmount(() => {
           </form>
         </section>
         <div class="service-content" data-business-content
-          v-show="!!user && businessReady && !connection.revalidating"
+          :hidden="!user || !businessReady || connection.revalidating"
           :inert="!user || !businessReady || connection.revalidating || navigationBusy" :aria-hidden="!user || !businessReady || connection.revalidating || navigationBusy">
         <Home v-if="retainedPage === 'home'" :user="user" :authenticated="routeContext.authenticated" :service="connection.phase"
           :revalidating="connection.revalidating" :counts="homeCounts" :allow-summary-refresh="false" @navigate="navigate" @explain="explain" />
