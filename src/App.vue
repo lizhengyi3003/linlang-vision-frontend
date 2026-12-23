@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import {
-  Activity, ArrowRight, Bot, ClipboardList, Clock3, ContactRound, LayoutDashboard,
+  Activity, ArrowRight, Bot, CircleAlert, ClipboardList, Clock3, ContactRound, LayoutDashboard,
   LogOut, PanelLeftClose, PanelLeftOpen, ScanFace, ShieldCheck, Siren, UserRound,
 } from 'lucide-vue-next'
 import { api, ApiError, businessReady, connection, errorText, formatTime, invalidateRequests, json,
@@ -36,7 +36,9 @@ const loginError = ref('')
 const username = ref('')
 const password = ref('')
 const signingIn = ref(false)
-const initialRoute = parseHomeHash(location.hash)
+const initialHash = location.hash || (location.pathname === '/admin' || location.pathname?.startsWith('/admin/') ? '#administration'
+  : location.pathname === '/big-screen' ? '#big-screen' : '#home')
+const initialRoute = parseHomeHash(initialHash)
 const navState = shallowRef(createHomeNavigation(initialRoute.ok ? initialRoute.hash : location.hash))
 const collapsed = ref(false)
 const clock = ref(Date.now() / 1000)
@@ -66,6 +68,9 @@ const navigation = [
   { id: 'home', label: '业务首页', icon: LayoutDashboard, grades: [] },
   { id: 'screening', label: '智能筛查', icon: ScanFace, grades: [], displayOnly: true },
   { id: 'screening-history', label: '筛查历史', icon: ClipboardList, grades: [], displayOnly: true },
+  { id: 'flow', label: '匿名人流', icon: Activity, grades: [], displayOnly: true },
+  { id: 'office', label: '缉私办通', icon: ContactRound, grades: [], displayOnly: true },
+  { id: 'big-screen', label: '数智大屏', icon: LayoutDashboard, grades: [], displayOnly: true },
   { id: 'dashboard', label: '实时总览', icon: LayoutDashboard, grades: ['camera.read'] },
   { id: 'records', label: '识别档案', icon: ContactRound, grades: ['subjects.read'] },
   { id: 'alerts', label: '告警复核', icon: Siren, grades: ['alerts.read'] },
@@ -73,13 +78,27 @@ const navigation = [
   { id: 'administration', label: '账号与权限', icon: ShieldCheck, grades: ['accounts.manage', 'roles.manage'] },
   { id: 'audit', label: '审计日志', icon: ClipboardList, grades: ['audit.read'] },
 ]
-const visible = computed(() => navigation.filter(item => item.id === 'home' || item.displayOnly || item.grades.some(can)))
+const visible = computed(() => navigation.filter(item => !user.value || item.id === 'home' || item.displayOnly || item.grades.some(can)))
+const publicDescriptions: Record<string, string> = {
+  screening: '图片、视频与网络来源的筛查工作区', 'screening-history': '查询筛查记录与任务详情',
+  flow: '查看匿名人流与统计会话', office: '团队协作与消息记录', 'big-screen': '业务运行态势展示',
+  dashboard: '摄像头、识别与采集会话', records: '参考照片、人员分类与档案管理',
+  alerts: '查看候选抓拍并记录人工复核', assistant: '基于明确提问的辅助分析',
+  administration: '账号与权限配置', audit: '操作记录与审计查询',
+}
+const publicModules = computed(() => visible.value.filter(item => item.id !== 'home'))
 const routeContext = computed(() => ({ user: user.value,
   authenticated: connection.auth === 'authenticated' && !connection.locked,
   service: connection.phase, revalidating: connection.revalidating }))
 const route = computed(() => resolveHomeRoute(navState.value.accepted.hash, routeContext.value))
 const current = computed(() => { const resolved = route.value; return resolved.ok ? navigation.find(item => item.id === resolved.route.id) : undefined })
 const page = computed(() => route.value.ok && route.value.state === 'available' ? route.value.route.id : null)
+// Keep only an already-authorized component alive while offline. Its private view stays hidden.
+const retainedPage = ref(page.value)
+watch([page, () => user.value?.id, () => connection.auth, () => connection.locked], () => {
+  if (!user.value || connection.locked || connection.auth === 'forbidden') retainedPage.value = null
+  else if (businessReady.value && !connection.revalidating) retainedPage.value = page.value
+}, { flush: 'sync' })
 const homeRoute = computed(() => route.value.ok && route.value.route.id === 'home')
 const screeningState = computed(() => createScreeningRouteState(routeContext.value, navState.value.accepted.hash,
   JSON.stringify([identityVersion.value, authorityEpoch, connection.generation, connection.auth, connection.locked]),
@@ -415,40 +434,13 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div v-if="!user" class="login-shell">
-    <aside class="login-visual">
-      <div class="brand login-brand"><div class="brand-mark"><ScanFace :size="27" /></div>
-        <div><b>临澜港</b><span>视觉分析台</span></div>
-      </div>
-      <div class="login-reticle" aria-hidden="true"><ScanFace :size="96" :stroke-width="0.9" /></div>
-      <div class="login-intro"><h1>口岸视觉分析</h1><p>实时监控、人员档案与候选告警复核</p></div>
-    </aside>
-    <main class="login-pane">
-      <form class="login-form" @submit.prevent="login">
-        <div class="login-icon"><ShieldCheck :size="25" /></div>
-        <h2>登录分析台</h2>
-        <section class="service-panel" aria-live="polite">
-          <strong>{{ serviceMessage }}</strong>
-          <span v-if="authLabel">{{ authLabel }}</span>
-          <span>人脸：{{ stateLabels[connection.status.models.face] }} · 物体：{{ stateLabels[connection.status.models.object] }}</span>
-          <button class="button" type="button" :disabled="connection.probing" @click="recheck">{{ connection.probing ? '正在检测…' : '重新检测服务' }}</button>
-        </section>
-        <label>用户名<input v-model="username" autocomplete="username" placeholder="请输入用户名" required /></label>
-        <label>密码<input v-model="password" type="password" autocomplete="current-password" placeholder="请输入密码" required /></label>
-        <p v-if="loginError" class="feedback error" role="alert">{{ loginError }}</p>
-        <button class="button primary login-submit" :disabled="signingIn">
-          {{ initializing ? '连接中…' : signingIn ? '登录中…' : '进入系统' }}<ArrowRight :size="17" />
-        </button>
-      </form>
-    </main>
-  </div>
-  <div v-else class="shell" :class="{ collapsed }">
+  <div class="shell" :class="{ collapsed }">
     <aside class="sidebar">
       <div class="brand"><div class="brand-mark"><ScanFace :size="23" /></div>
         <div class="brand-text"><b>临澜港</b><span>视觉分析台</span></div>
       </div>
       <nav aria-label="主菜单">
-        <button v-for="item in visible" :key="item.id" :title="item.label" type="button"
+        <button v-for="item in visible" :key="item.id" :title="item.label" :aria-label="item.label" type="button"
           :class="{ selected: current?.id === item.id }" :aria-current="current?.id === item.id ? 'page' : undefined" :disabled="navigationBusy"
           @click="navigate(item.id)">
           <component :is="item.icon" :size="18" /><span>{{ item.label }}</span>
@@ -461,8 +453,9 @@ onBeforeUnmount(() => {
         </button>
         <div class="account-strip">
           <div class="avatar"><UserRound :size="17" /></div>
-          <div class="account-text"><strong>{{ user.username }}</strong><span>{{ user.role }}</span></div>
-          <button class="icon-button logout" title="退出登录" type="button" @click="logout"><LogOut :size="17" /></button>
+          <div class="account-text"><strong>{{ user?.username ?? '访客预览' }}</strong>
+            <span>{{ user ? (businessReady && !connection.revalidating ? user.role : '会话待核验') : '登录后核验权限' }}</span></div>
+          <button v-if="user" class="icon-button logout" title="退出登录" type="button" @click="logout"><LogOut :size="17" /></button>
         </div>
       </div>
     </aside>
@@ -470,7 +463,7 @@ onBeforeUnmount(() => {
       <header class="topbar">
         <div class="breadcrumb"><span>监控中心</span><span class="divider">/</span><strong>{{ current?.label ?? '工作台' }}</strong></div>
         <div class="top-meta">
-          <span class="top-system"><Activity :size="15" /><span>单路演示</span></span>
+          <span class="top-system"><Activity :size="15" /><span>{{ businessReady && !connection.revalidating ? '业务工作台' : '前端浏览' }}</span></span>
           <span class="top-clock"><Clock3 :size="15" />{{ formatTime(clock) }} <small>CST</small></span>
         </div>
       </header>
@@ -488,10 +481,55 @@ onBeforeUnmount(() => {
           <div><button class="button" type="button" @click="cancelNavigation(intent.id)">取消，保留采集</button>
             <button class="button primary" type="button" @click="confirmNavigation(intent.id)">停止采集并返回</button></div>
         </section>
-        <div class="service-content" :class="{ 'is-unverified': !businessReady || connection.revalidating }">
-        <div v-if="!businessReady || connection.revalidating" class="service-cover"><strong>{{ authLabel || '服务暂不可用' }}</strong><p>下方为上次已加载内容，尚未确认有效；恢复后将核验权限并刷新。</p><button class="button" type="button" @click="recheck">重新检测</button></div>
-        <div :inert="!businessReady || connection.revalidating || navigationBusy" :aria-hidden="!businessReady || connection.revalidating || navigationBusy">
-        <Home v-if="homeRoute" :user="user" :authenticated="routeContext.authenticated" :service="connection.phase"
+        <section v-if="!user || !businessReady || connection.revalidating" class="public-workspace" :class="{ 'has-login': !user }" aria-label="前端工作台">
+          <div class="public-main">
+            <header class="page-head"><div><p class="shell-eyebrow">临澜港 · 口岸视觉分析</p>
+              <h1>{{ homeRoute ? '业务首页' : current?.label ?? '页面不可用' }}</h1>
+              <p>页面与导航可继续浏览，业务内容将在服务可用并完成身份核验后加载。</p></div></header>
+            <template v-if="homeRoute">
+              <section class="card shell-intro">
+                <ScanFace :size="32" aria-hidden="true" /><div><h2>视觉研判，从这里开始</h2>
+                  <p>{{ user ? '业务连接暂不可用。当前草稿保留在本次会话，重新核验后继续。' : '浏览功能入口与运行状态；登录后按账号权限进入业务工作区。' }}</p></div>
+              </section>
+              <div class="public-modules" aria-label="功能入口">
+                <button v-for="item in publicModules" :key="item.id" type="button" class="card public-module"
+                  :data-public-module="item.id" @click="navigate(item.id)">
+                  <component :is="item.icon" :size="21" aria-hidden="true" />
+                  <span><strong>{{ item.label }}</strong><small>{{ publicDescriptions[item.id] }}</small>
+                    <em>{{ user ? '业务内容暂不可用' : '登录后核验权限' }}</em></span><ArrowRight :size="15" aria-hidden="true" />
+                </button>
+              </div>
+            </template>
+            <section v-else class="card module-unavailable" role="status" :data-module-unavailable="route.ok ? route.route.id : 'unknown'">
+              <CircleAlert :size="27" aria-hidden="true" />
+              <h2>{{ !route.ok ? '页面地址无效' : connection.auth === 'forbidden' ? '账号访问被拒绝' : '业务内容暂不可用' }}</h2>
+              <p>{{ !route.ok ? route.message : user ? '当前内容暂不展示。恢复连接后将重新核验身份与权限，不会自动提交操作。' : '请在服务恢复后登录，核验权限后查看此模块的数据。' }}</p>
+              <div class="shell-actions"><button class="button" type="button" :disabled="connection.probing" @click="recheck">重新检测服务</button>
+                <button class="text-button" type="button" @click="navigate('home')">返回业务首页</button></div>
+            </section>
+            <section class="card shell-status" aria-label="模块可用性">
+              <div><span>业务连接</span><strong>{{ stateLabels[connection.status.home] ?? '待确认' }}</strong></div>
+              <div><span>人脸模型</span><strong>{{ stateLabels[connection.status.models.face] }}</strong></div>
+              <div><span>物体模型</span><strong>{{ stateLabels[connection.status.models.object] }}</strong></div>
+              <div><span>业务数据</span><strong>尚未核验</strong></div>
+            </section>
+          </div>
+          <form v-if="!user" class="card login-form shell-login" @submit.prevent="login">
+            <div class="login-icon"><ShieldCheck :size="25" /></div><h2>登录分析台</h2>
+            <p class="dim">登录后查看获授的业务内容。</p>
+            <section class="service-panel" aria-live="polite"><strong>{{ serviceMessage }}</strong><span v-if="authLabel">{{ authLabel }}</span>
+              <button class="text-button" type="button" :disabled="connection.probing" @click="recheck">重新检测服务</button></section>
+            <label>用户名<input v-model="username" autocomplete="username" placeholder="请输入用户名" required /></label>
+            <label>密码<input v-model="password" type="password" autocomplete="current-password" placeholder="请输入密码" required /></label>
+            <p v-if="loginError" class="feedback error" role="alert">{{ loginError }}</p>
+            <button class="button primary login-submit" :disabled="signingIn || connection.phase !== 'ready'">
+              {{ signingIn ? '登录中…' : connection.phase === 'ready' ? '进入系统' : '等待业务服务恢复' }}<ArrowRight :size="17" /></button>
+          </form>
+        </section>
+        <div class="service-content" data-business-content
+          v-show="!!user && businessReady && !connection.revalidating"
+          :inert="!user || !businessReady || connection.revalidating || navigationBusy" :aria-hidden="!user || !businessReady || connection.revalidating || navigationBusy">
+        <Home v-if="retainedPage === 'home'" :user="user" :authenticated="routeContext.authenticated" :service="connection.phase"
           :revalidating="connection.revalidating" :counts="homeCounts" :allow-summary-refresh="false" @navigate="navigate" @explain="explain" />
         <section v-else-if="page === 'screening' || page === 'screening-history'" class="screening-pages" aria-label="智能筛查工作区">
           <template v-for="entry in screeningEntries" :key="entry.key">
@@ -513,19 +551,19 @@ onBeforeUnmount(() => {
             <ScreeningHistory v-else :context="entry.context" :query="entry.historyQuery" :view="entry.history" />
           </template>
         </section>
-        <Dashboard :key="'dashboard:' + identityVersion" :live-fresh="realtimeFresh" v-else-if="page === 'dashboard'" :camera="camera" :counts="can('alerts.read') && countsReady ? counts : null"
+        <Dashboard :key="'dashboard:' + identityVersion" :live-fresh="realtimeFresh" v-else-if="retainedPage === 'dashboard'" :camera="camera" :counts="can('alerts.read') && countsReady ? counts : null"
           :can-publish="can('camera.publish')" :can-enroll="can('subjects.read') && can('subjects.write')"
           :control="control" @open-alerts="navigate('alerts')" />
-        <Records :key="'records:' + identityVersion" v-else-if="page === 'records'" :editable="can('subjects.write')" :can-manage-dictionaries="canManageDictionaries" />
-        <Alerts :key="'alerts:' + identityVersion + ':' + connection.refreshVersion" v-else-if="page === 'alerts' && countsReady" :counts="counts" :can-review="can('alerts.review')" />
+        <Records :key="'records:' + identityVersion" v-else-if="retainedPage === 'records'" :editable="can('subjects.write')" :can-manage-dictionaries="canManageDictionaries" />
+        <Alerts :key="'alerts:' + identityVersion + ':' + connection.refreshVersion" v-else-if="retainedPage === 'alerts' && countsReady" :counts="counts" :can-review="can('alerts.review')" />
         <div v-else-if="page === 'alerts'" class="card empty" role="status">告警汇总尚未加载或暂不可用，正在核对状态。</div>
-        <Assistant :key="'assistant:' + identityVersion" v-else-if="page === 'assistant'" :can-attach="can('subjects.read')"
+        <Assistant :key="'assistant:' + identityVersion" v-else-if="retainedPage === 'assistant'" :can-attach="can('subjects.read')"
           :can-capture="can('camera.read')" :camera-state="camera?.state" :preferred-mode="camera?.mode" />
-        <Administration :key="'admin:' + identityVersion + ':' + connection.refreshVersion" v-else-if="page === 'administration' || page === 'audit'"
-          :audit="page === 'audit'" :can-accounts="can('accounts.manage')" :can-roles="can('roles.manage')" :current-user-id="user.id" />
+        <Administration :key="'admin:' + identityVersion + ':' + connection.refreshVersion" v-else-if="user && (retainedPage === 'administration' || retainedPage === 'audit')"
+          :audit="retainedPage === 'audit'" :can-accounts="can('accounts.manage')" :can-roles="can('roles.manage')" :current-user-id="user.id" />
         <FeatureUnavailable v-else :title="current?.label ?? '页面不可用'" :state="route.ok && route.state !== 'available' ? route.state : 'unavailable'"
           :reason="route.ok ? route.reason : route.message" @back="navigate('home')" />
-      </div></div>
+      </div>
         <SystemFooter :version="packageInfo.version" :management="page === 'administration' || page === 'audit'" />
       </main>
     </div>

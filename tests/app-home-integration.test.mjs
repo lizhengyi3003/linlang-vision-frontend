@@ -58,11 +58,11 @@ export function startStatusMonitoring() {connection.managed = true; void probeSt
 export function unauthorized() {setAuthentication('anonymous'); for (const listener of listeners) listener();}
 `;
 
-function environment(hash = '') {
+function environment(hash = '', pathname = '/') {
   const descriptors = new Map(), streams = [], events = [], sockets = [], mediaRequests = [], timers = new Map();
   let timerID = 0, historyIndex = 0;
   const install = (key, value) => {descriptors.set(key, Object.getOwnPropertyDescriptor(globalThis, key)); Object.defineProperty(globalThis, key, {value, configurable:true, writable:true});};
-  const location = {hash, protocol:'https:', host:'synthetic.invalid'};
+  const location = {hash, pathname, protocol:'https:', host:'synthetic.invalid'};
   const window = new EventTarget(), document = new EventTarget();
   const historyEntries = [{hash, state:null}], travel = [], historyCalls = [];
   const dispatch = () => {window.dispatchEvent(new Event('popstate')); window.dispatchEvent(new Event('hashchange'));};
@@ -114,7 +114,7 @@ function environment(hash = '') {
 }
 
 const renderer = Vue.createRenderer({
-  createElement:type => Object.assign(new EventTarget(), {type, tagName:type.toUpperCase(), props:{}, children:[], parent:null, getRootNode:() => globalThis.document}), createText:text => ({text, children:[]}), createComment:comment => ({comment, children:[]}),
+  createElement:type => Object.assign(new EventTarget(), {type, tagName:type.toUpperCase(), props:{}, style:{}, children:[], parent:null, getRootNode:() => globalThis.document}), createText:text => ({text, children:[]}), createComment:comment => ({comment, children:[]}),
   insert(node, parent, anchor) {if (node.parent) node.parent.children = node.parent.children.filter(child => child !== node); const index = anchor ? parent.children.indexOf(anchor) : -1; node.parent = parent; index < 0 ? parent.children.push(node) : parent.children.splice(index, 0, node);},
   remove(node) {if (node.parent) node.parent.children = node.parent.children.filter(child => child !== node); node.parent = null;},
   setText(node, text) {node.text = text;}, setElementText(node, text) {node.text = text; node.children = [];},
@@ -158,8 +158,8 @@ async function loadApp(apiModuleSource = apiSource) {
   }
   return {api, App:await component('App'), Home:await component('Home'), navigation:await import(imports['./homeNavigation'])};
 }
-async function app({hash = '', user = actor(), handler} = {}) {
-  const env = environment(hash); let mounted;
+async function app({hash = '', pathname = '/', user = actor(), handler} = {}) {
+  const env = environment(hash, pathname); let mounted;
   try {
     const loaded = await loadApp(); const {api} = loaded;
     api.driver.actor = user;
@@ -193,6 +193,104 @@ test('actual App defaults to Home, static package footer, no new summary GET or 
     nodes(t.tree, node => node.type === 'article').forEach(node => node.props.onMouseenter?.()); await flush();
     assert.equal(t.api.driver.calls.length, before);
   } finally {await t.close();}
+});
+
+test('public shell remains navigable before identity is known and does not mount privileged pages', async () => {
+  const pending = deferred();
+  const t = await app({handler:path => path === '/_service/status' ? pending.promise : undefined});
+  try {
+    const nav = nodes(t.tree, node => node.type === 'nav' && node.props['aria-label'] === '主菜单')[0];
+    assert.ok(nav, 'real App renders full navigation before status or /me');
+    assert.match(text(t.tree), /登录分析台/); assert.match(text(t.tree), /登录后核验权限/);
+    const records = nodes(nav, node => node.type === 'button' && /识别档案/.test(text(node)))[0];
+    records.props.onClick(); await flush();
+    assert.equal(t.state.navState.accepted.hash, '#records');
+    assert.deepEqual(pages(t.tree), []); assert.match(text(t.tree), /识别档案/);
+    assert.ok(nodes(t.tree, node => node.props?.['data-module-unavailable'] === 'records').length);
+    assert.deepEqual(t.api.driver.calls.map(call => call.path), ['/_service/status']);
+    assert.equal(t.env.mediaRequests.length, 0); assert.equal(t.env.events.length, 0);
+    pending.resolve({...ready(), home:'unreachable', api:'unavailable'}); await flush();
+    assert.deepEqual(pages(t.tree), []); assert.equal(t.state.user, null);
+  } finally {pending.resolve({...ready(), home:'unreachable', api:'unavailable'}); await t.close();}
+});
+
+test('outage keeps the workspace and original component hidden, recovery verifies once before exposing it', async () => {
+  const me = deferred(); let outage = false, recovering = false;
+  const t = await app({hash:'#records', handler:path => path === '/_service/status' && outage ? {...ready(), home:'unreachable', api:'unavailable'}
+    : path === '/api/me' && recovering ? me.promise : undefined});
+  try {
+    const original = nodes(t.tree, node => node.props?.['data-page'] === 'Records')[0];
+    assert.ok(original); outage = true;
+    await t.state.recheck(); await flush();
+    assert.ok(nodes(t.tree, node => node === original).length, 'draft-owning component remains mounted');
+    const hidden = nodes(t.tree, node => node.props?.['data-business-content'] !== undefined)[0];
+    assert.equal(hidden.props.inert, true); assert.equal(hidden.props['aria-hidden'], true);
+    assert.ok(nodes(t.tree, node => node.props?.['data-module-unavailable'] === 'records').length);
+    assert.ok(nodes(t.tree, node => node.type === 'nav' && node.props['aria-label'] === '主菜单').length);
+    assert.equal(t.env.events[0].closed, true);
+    const before = t.api.driver.calls.length; t.state.navigate('home'); await flush();
+    assert.ok(nodes(t.tree, node => node === original).length, 'public Home does not discard the hidden draft');
+    t.state.navigate('assistant'); await flush(); t.state.navigate('records'); await flush();
+    assert.equal(t.api.driver.calls.length, before);
+    outage = false; recovering = true;
+    await t.state.recheck(); await flush();
+    assert.equal(hidden.props.inert, true, 'ready origin alone does not validate the session');
+    assert.equal(t.api.driver.calls.filter(call => call.path === '/api/me').length, 2);
+    me.resolve(actor()); await flush();
+    assert.equal(t.api.connection.auth, 'authenticated'); assert.equal(hidden.props.inert, false);
+    assert.ok(nodes(t.tree, node => node === original).length);
+    assert.equal(t.env.events.filter(event => !event.closed).length, 1);
+  } finally {me.resolve(actor()); await t.close();}
+});
+
+test('expired session clears private components while public navigation stays usable', async () => {
+  const t = await app({hash:'#administration'});
+  try {
+    assert.deepEqual(pages(t.tree), ['Administration']);
+    t.api.unauthorized(); await flush();
+    assert.equal(t.state.user, null); assert.deepEqual(pages(t.tree), []);
+    assert.ok(nodes(t.tree, node => node.type === 'nav' && node.props['aria-label'] === '主菜单').length);
+    assert.match(text(t.tree), /登录分析台/);
+    const calls = t.api.driver.calls.length; t.state.navigate('alerts'); await flush();
+    assert.deepEqual(pages(t.tree), []); assert.equal(t.api.driver.calls.length, calls);
+  } finally {await t.close();}
+});
+
+test('origin page paths select an honest public module and never authenticate from a URL', async () => {
+  for (const [pathname, hash, target] of [
+    ['/', '', 'home'], ['/login', '', 'home'], ['/admin', '', 'administration'],
+    ['/admin/users', '', 'administration'], ['/big-screen', '', 'big-screen'],
+    ['/login', '#records', 'records'], ['/', '#dashboard?admin=true', null],
+  ]) {
+    const t = await app({pathname, hash, handler:path => path === '/_service/status'
+      ? {...ready(), home:'unreachable', api:'unavailable'} : undefined});
+    try {
+      assert.equal(t.state.route.ok ? t.state.route.route.id : null, target);
+      assert.equal(t.state.user, null); assert.deepEqual(pages(t.tree), []);
+      assert.deepEqual(t.api.driver.calls.map(call => call.path), ['/_service/status']);
+      assert.equal(t.env.location.pathname, pathname);
+      assert.equal(t.env.mediaRequests.length, 0); assert.equal(t.env.events.length, 0);
+    } finally {await t.close();}
+  }
+});
+
+test('offline navigation does not expose retired actor contents when recovery authenticates a different account', async () => {
+  let outage = false; const me = deferred();
+  const t = await app({hash:'#records', handler:path => path === '/_service/status' && outage
+    ? {...ready(), home:'unreachable', api:'unavailable'} : undefined});
+  try {
+    const old = nodes(t.tree, node => node.props?.['data-page'] === 'Records')[0];
+    outage = true; await t.state.recheck(); await flush();
+    t.api.driver.actor = actor('B', []); outage = false;
+    t.api.driver.handler = path => path === '/_service/status' ? ready() : path === '/api/me' ? me.promise
+      : Promise.reject(new Error('new actor has no business permission'));
+    await t.state.recheck(); await flush();
+    me.resolve(actor('B', [])); await flush();
+    assert.equal(t.state.user.id, 'B'); assert.equal(t.state.route.state, 'forbidden');
+    assert.deepEqual(pages(t.tree), []);
+    assert.equal(nodes(t.tree, node => node === old).length, 0);
+    assert.equal(t.state.homeCounts.state, 'forbidden');
+  } finally {me.resolve(actor('B', [])); await t.close();}
 });
 
 test('actual App preserves all six old authorized deep links and account identity prop', async () => {
