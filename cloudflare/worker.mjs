@@ -4,6 +4,7 @@ const SERVER_RENDERED_PROFILE = 'server-rendered';
 const MODEL_STATES = new Set(['ready', 'loading', 'error']);
 const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const SHELL_CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self' wss://vision.feichuan.ltd; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
 
 export function namespace(path, name) {
   return path === `/${name}` || path.startsWith(`/${name}/`);
@@ -101,6 +102,45 @@ function isServerRenderedPath(path) {
     || path === '/big-screen' || namespace(path, 'static');
 }
 
+function isShellNavigation(request, path) {
+  if (!['GET','HEAD'].includes(request.method) || namespace(path,'static')
+    || !isServerRenderedPath(path) || !request.headers.get('Accept')?.toLowerCase().includes('text/html')) return false;
+  try { return !decodeURIComponent(path).split('/').at(-1).includes('.'); }
+  catch { return false; }
+}
+
+async function localAssets(request, env, shell = false) {
+  if (!['GET','HEAD'].includes(request.method)) return failure('METHOD_NOT_ALLOWED','静态页面仅支持 GET 或 HEAD',405);
+  if (!/^[a-f0-9]{40}$/.test(env.FRONTEND_RELEASE || '') || typeof env.ASSETS?.fetch !== 'function') {
+    return failure('STATIC_SHELL_UNAVAILABLE','本次发布的静态页面不可用');
+  }
+  let response;
+  try {
+    // The binding bypasses the Worker. Fetch / because HTML handling can redirect
+    // /index.html back to /. Do not forward query, cookies or conditional headers.
+    const url = new URL(shell ? '/' : new URL(request.url).pathname, env.PUBLIC_ORIGIN);
+    response = await env.ASSETS.fetch(new Request(url, {method:request.method,
+      headers:{Accept:shell ? 'text/html' : '*/*'}, signal:request.signal}));
+    const html = (response.headers.get('Content-Type') || '').toLowerCase().split(';')[0] === 'text/html';
+    if (response.status !== 200 || html !== shell || response.headers.has('cf-mitigated')) {
+      await response.body?.cancel();
+      return failure(response.status === 404 || !shell && html ? 'NOT_FOUND' : 'STATIC_SHELL_UNAVAILABLE',
+        '没有可用的本地页面或资源',response.status === 404 || !shell && html ? 404 : 503);
+    }
+    const headers = secureHeaders(response.headers);
+    headers.delete('Set-Cookie');
+    headers.set('Content-Security-Policy',SHELL_CSP);
+    headers.set('Permissions-Policy','camera=(self), microphone=(), geolocation=()');
+    headers.set('X-Class-Release',env.FRONTEND_RELEASE);
+    headers.set('X-Class-App-Profile','vue');
+    if (shell) headers.set('X-Class-Fallback','origin-unavailable');
+    return new Response(request.method === 'HEAD' ? null : response.body,{status:200,headers});
+  } catch {
+    try { await response?.body?.cancel(); } catch { /* Already consumed. */ }
+    return failure('STATIC_SHELL_UNAVAILABLE','本次发布的静态页面不可用');
+  }
+}
+
 function hasSafeNonceCsp(value) {
   if (typeof value !== 'string' || value.length === 0 || value.length > 8192) return false;
   const directives = new Map();
@@ -165,6 +205,7 @@ async function status(request, env) {
 
 async function proxy(request, env, path) {
   const serverRendered = isServerRenderedProfile(env) && isServerRenderedPath(path);
+  const shellNavigation = serverRendered && isShellNavigation(request,path);
   if (serverRendered && request.method !== 'GET' && request.method !== 'HEAD') {
     return failure('METHOD_NOT_ALLOWED', '页面和静态资源仅支持 GET 或 HEAD', 405);
   }
@@ -177,11 +218,13 @@ async function proxy(request, env, path) {
     return failure('REQUEST_TOO_LARGE', '单次请求不得超过 64 MiB（含上传封装）', 413);
   }
   const controller = new AbortController();
-  let tooLarge = false, timedOut = false;
+  let tooLarge = false, timedOut = false, originFailed = false;
   const isChat = path === '/api/chat' || path === '/api/agent/connection/test';
-  const timeout = isChat ? 110000 : /\/photos(?:\/batch)?$|\/attachments$/.test(path) ? 120000 : 20000;
-  const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeout);
-  const cancel = () => controller.abort();
+  const timeout = shellNavigation ? 2000 : isChat ? 110000 : /\/photos(?:\/batch)?$|\/attachments$/.test(path) ? 120000 : 20000;
+  let rejectNavigation;
+  const navigationDeadline = shellNavigation ? new Promise((_,reject) => { rejectNavigation = reject; }) : null;
+  const timer = setTimeout(() => { timedOut = true; controller.abort(); rejectNavigation?.(new Error('navigation_timeout')); }, timeout);
+  const cancel = () => { controller.abort(); rejectNavigation?.(new Error('navigation_cancelled')); };
   request.signal.addEventListener('abort', cancel, {once: true});
   let body = request.body;
   if (body) {
@@ -195,19 +238,38 @@ async function proxy(request, env, path) {
     }}));
   }
   try {
+    if (request.signal.aborted) throw new Error('request_cancelled');
     const original = new URL(request.url);
     const upstream = new URL(env.ORIGIN_URL);
     upstream.pathname = original.pathname; upstream.search = original.search;
-    const response = await fetch(upstream, {
+    const pending = fetch(upstream, {
       method: request.method, headers: originHeaders(request, env), body,
       redirect: 'manual', signal: controller.signal, cache: 'no-store', duplex: 'half',
-    });
+    }).catch(error => { originFailed = true; throw error; });
+    const checked = shellNavigation ? pending.then(response => {
+      if (controller.signal.aborted) {
+        Promise.resolve(response.body?.cancel()).catch(() => {});
+        throw new Error('late_navigation_response');
+      }
+      return response;
+    }) : pending;
+    const response = await (shellNavigation ? Promise.race([checked,navigationDeadline]) : checked);
     const type = response.headers.get('Content-Type') || '';
+    if (serverRendered && response.headers.get('cf-mitigated')?.toLowerCase() === 'challenge') {
+      await response.body?.cancel();
+      const rejected = failure('ORIGIN_AUTH_ERROR','后端入口需要验证，请稍后重试');
+      rejected.headers.set('cf-mitigated','challenge');
+      return rejected;
+    }
     const safePageRedirect = serverRendered && safeSameOriginRedirect(response, env);
     const unsafeServerRedirect = serverRendered && response.status >= 300 && response.status < 400 && !safePageRedirect;
     if (unsafeServerRedirect || ((response.status === 401 || response.status === 403 || response.status >= 300 && response.status < 400 && !safePageRedirect) && !type.includes('application/json'))) {
       await response.body?.cancel();
       return failure('ORIGIN_AUTH_ERROR', '后端入口暂时无法通过验证，请稍后重试');
+    }
+    if (shellNavigation && response.status >= 500) {
+      await response.body?.cancel();
+      return localAssets(request,env,true);
     }
     if (response.status >= 500 && !type.includes('application/json')) {
       await response.body?.cancel();
@@ -239,6 +301,7 @@ async function proxy(request, env, path) {
     return new Response(response.body, {status: response.status, statusText: response.statusText, headers});
   } catch {
     if (tooLarge) return failure('REQUEST_TOO_LARGE', '单次请求不得超过 64 MiB（含上传封装）', 413);
+    if (shellNavigation && (originFailed || timedOut) && !request.signal.aborted) return localAssets(request,env,true);
     if (timedOut) return failure('GATEWAY_TIMEOUT', '等待后端超时；写入结果可能未知，请核对后再操作', 504);
     return failure('HOME_UNAVAILABLE', 'HOME 服务当前不可达，请稍后再试');
   } finally {
@@ -256,6 +319,7 @@ export default {
     }
     if (namespace(path, '_service')) return failure('NOT_FOUND', '没有此服务端点', 404);
     if (namespace(path, 'api') || namespace(path, 'ws')) return proxy(request, env, path);
+    if (namespace(path,'assets') && env.ASSETS) return localAssets(request,env);
     if (isServerRenderedProfile(env) && isServerRenderedPath(path)) return proxy(request, env, path);
     return failure('NOT_FOUND', '没有此页面或资源', 404);
   },

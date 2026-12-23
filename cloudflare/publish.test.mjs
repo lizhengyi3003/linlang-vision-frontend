@@ -42,7 +42,7 @@ function fixture(options = {}) {
     },
     async readFile(file) {
       if (files.has(file)) return files.get(file);
-      if (file.endsWith('metadata.json')) return JSON.stringify({main_module:'worker.mjs',bindings:[{type:'plain_text',name:'PUBLIC_ORIGIN',text:env.PUBLIC_SITE_URL}],assets:{config:structuredClone(assetConfig)}});
+      if (file.endsWith('metadata.json')) return JSON.stringify({main_module:'worker.mjs',bindings:[{type:'plain_text',name:'PUBLIC_ORIGIN',text:env.PUBLIC_SITE_URL},...(options.metadataAssets||[])],assets:{config:structuredClone(assetConfig)}});
       if (file.endsWith('_headers')) return "/*\n  Content-Security-Policy: default-src 'self'\n";
       if (file.endsWith('worker.mjs')) return 'export default {fetch(){return new Response()}}';
       throw new Error('Unexpected fixture file');
@@ -107,6 +107,7 @@ function fixture(options = {}) {
       const id = p.split('/').at(-1);
       const release = id === ids.next ? sha : id === ids.old2 ? oldSha2 : oldSha;
       let values = bindings(release);
+      if(id===ids.next&&!options.lostAssets)values.push({type:'assets',name:'ASSETS'});
       if (options.lostSecret && id === ids.next) values = values.filter(b => b.name !== 'EXISTING_OTHER_SECRET');
       if (options.invalidBaseline && id === ids.old) values = values.filter(b => b.name !== 'FRONTEND_RELEASE');
       if (options.badRestoredBinding && id === ids.old && state.deploymentPosts.length > 1) values = bindings(sha);
@@ -154,6 +155,108 @@ function fixture(options = {}) {
     ...(options.realGuards ? {} : {mainCheck,releaseCheck:publicCheck}),...extra});};
   return {state,run,env,before};
 }
+
+test('independent shell publisher binds same-release native Assets and preserves config and secrets', async () => {
+  for(const metadataAssets of [[],[{type:'assets',name:'ASSETS'}]]){
+    const f=fixture({metadataAssets});await f.run({operation:'prepare'});
+    assert.deepEqual(f.state.metadata.bindings.filter(v=>v.name==='ASSETS'),[{type:'assets',name:'ASSETS'}]);
+    assert.equal(f.state.deploymentPosts.length,0);assert.deepEqual(f.state.metadata.assets.config.run_worker_first,assetConfig.run_worker_first);
+    assert.deepEqual(f.state.metadata.keep_bindings,['secret_text']);
+  }
+});
+
+test('independent shell publisher refuses conflicting Assets names before upload and absent native binding before activation', async () => {
+  for(const metadataAssets of [[{type:'plain_text',name:'ASSETS',text:'wrong'}],[{type:'assets',name:'ASSETS'},{type:'assets',name:'ASSETS'}]]){
+    const f=fixture({metadataAssets});await assert.rejects(f.run({operation:'prepare'}),error=>error.code==='ASSETS_BINDING_CONFLICT');
+    assert.equal(f.state.uploaded,false);assert.equal(f.state.events.some(v=>v.includes('assets-upload-session')),false);
+    assert.equal(f.state.deploymentPosts.length,0);
+  }
+  const f=fixture({lostAssets:true});await assert.rejects(f.run(),error=>error.code==='ASSETS_BINDING_NOT_PRESERVED');
+  assert.equal(f.state.uploaded,true);assert.equal(f.state.deploymentPosts.length,0);
+});
+
+const degraded=(release=oldSha,changes={})=>({verified:false,release,home:'unreachable',api:'unavailable',operator_confirmed:false,
+  verification_method:'visible-edge-browser',baseline_observation:{kind:'origin-unavailable',deployment_id:ids.before,expected_release:release,
+    root_status:503,gateway_code:'HOME_UNAVAILABLE',status_json:true,no_challenge:true,no_page_error:true,release_header_verified:false,...changes}});
+const recoveryEnv={CLASS_RELEASE_RECOVERY_BASELINE:ids.before,CLASS_RELEASE_BROWSER_PROFILE:'server-rendered-shell'};
+
+test('degraded baseline requires explicit exact native snapshot and records unavailable old page separately from new verification', async () => {
+  const prepared=await fixture().run({operation:'prepare'}),f=fixture({env:recoveryEnv});
+  const report=await f.run({operation:'promote',candidate:prepared,releaseCheck:async args=>{
+    if(args.purpose==='preflight'){assert.equal(args.previousDeploymentId,ids.before);return degraded();}
+    return {verified:true,release:args.sha};
+  }});
+  assert.equal(report.status,'verified');assert.equal(report.baseline_observation.release_header_verified,false);
+  assert.equal(safePublishReport(report).baseline_observation.kind,'origin-unavailable');
+  assert.equal(f.state.deploymentPosts.length,1);
+});
+
+test('degraded baseline never opens generic bypass or tolerates false evidence, drift or wrong identity', async () => {
+  const prepared=await fixture().run({operation:'prepare'});
+  for(const [env,observation] of [[{},degraded()],[{...recoveryEnv,CLASS_RELEASE_RECOVERY_BASELINE:ids.other},degraded()],
+    [recoveryEnv,degraded(oldSha,{no_challenge:false})],[recoveryEnv,degraded(oldSha,{no_page_error:false})],
+    [recoveryEnv,degraded(oldSha,{gateway_code:'ORIGIN_AUTH_ERROR'})],[recoveryEnv,degraded(sha)],
+    [recoveryEnv,{...degraded(),home:'reachable'}]]){
+    const f=fixture({env});await assert.rejects(f.run({operation:'promote',candidate:prepared,releaseCheck:async()=>observation}));
+    assert.equal(f.state.deploymentPosts.length,0);
+  }
+  const f=fixture({env:recoveryEnv});
+  await assert.rejects(f.run({operation:'promote',candidate:prepared,releaseCheck:async()=>{
+    f.state.active={...f.state.active,id:ids.intervening};return degraded();}}),error=>error.code==='BASELINE_CHANGED_DURING_BROWSER_PREFLIGHT');
+  assert.equal(f.state.deploymentPosts.length,0);
+});
+
+test('degraded baseline owned rollback restores native state but never reports unavailable browser as verified', async () => {
+  const prepared=await fixture().run({operation:'prepare'}),f=fixture({env:recoveryEnv});
+  await assert.rejects(f.run({operation:'promote',candidate:prepared,releaseCheck:async args=>{
+    if(args.purpose==='promotion')throw Object.assign(new Error('synthetic'),{code:'BROWSER_PAGE_SCRIPT_ERROR'});
+    return degraded(args.sha);
+  }}),error=>{
+    const report=safePublishReport(error.report);
+    assert.equal(report.cause.code,'BROWSER_PAGE_SCRIPT_ERROR');assert.equal(report.rollback.status,'restored-degraded');
+    assert.equal(report.rollback.native_status,'restored');assert.equal(report.rollback.native_recheck_status,'verified');
+    assert.equal(report.rollback.browser_status,'degraded');assert.equal(report.rollback.browser_results[0].status,'degraded');return true;
+  });
+  assert.deepEqual(f.state.deploymentPosts.map(v=>v.versions),[[{version_id:ids.next,percentage:100}],f.before.versions]);
+});
+
+test('degraded baseline does not relax foreign ownership or failed final restore-native checks',async()=>{
+  const prepared=await fixture().run({operation:'prepare'});
+  for(const takeover of ['before-restore','after-browser']){
+    const f=fixture({env:recoveryEnv});
+    await assert.rejects(f.run({operation:'promote',candidate:prepared,releaseCheck:async args=>{
+      if(args.purpose==='promotion'){
+        if(takeover==='before-restore')f.state.active={...f.state.active,id:ids.intervening};
+        throw Object.assign(new Error('synthetic'),{code:'BROWSER_CHALLENGE_REJECTED'});
+      }
+      if(args.purpose==='rollback')f.state.active={...f.state.active,id:ids.intervening};
+      return degraded(args.sha);
+    }}),error=>{
+      assert.equal(error.report.cause.code,'BROWSER_CHALLENGE_REJECTED');
+      assert.equal(error.report.rollback.status,takeover==='before-restore'?'skipped-not-owner':'failed');
+      if(takeover==='after-browser'){
+        assert.equal(error.report.rollback.browser_status,'degraded');
+        assert.equal(error.report.rollback.native_recheck_status,'failed');
+        assert.equal(error.report.rollback.cause.code,'RESTORE_SUPERSEDED');
+      }return true;
+    });
+    assert.equal(f.state.deploymentPosts.length,takeover==='before-restore'?1:2);
+  }
+});
+
+test('degraded baseline reports only primitive allowlisted fields and invalid config performs no native operation',async()=>{
+  let hooks=0;const boxed=new String(ids.before);boxed.toJSON=()=>{hooks++;return 'synthetic-private';};
+  const prepared=await fixture().run({operation:'prepare'}),f=fixture({env:{...recoveryEnv,CLASS_RELEASE_RECOVERY_BASELINE:boxed}});
+  await assert.rejects(f.run({operation:'promote',candidate:prepared}),error=>error.code==='RECOVERY_BASELINE_INVALID');
+  assert.equal(f.state.cfCalls,0);assert.equal(f.state.deploymentPosts.length,0);
+  const observation={...degraded().baseline_observation};
+  Object.defineProperty(observation,'gateway_code',{get(){hooks++;throw new Error('synthetic-private');}});
+  const safe=safePublishReport({baseline_observation:observation,
+    public_health:{verified:true,site_profile:'vue-fallback',backend_ready:false,home:'unreachable',api:'unavailable',
+      shell_checks:{public_shell:true,navigation:true,login:true,toJSON(){hooks++;return 'synthetic-private';}}}});
+  assert.equal(safe.baseline_observation,undefined);assert.equal(safe.public_health.backend_ready,false);
+  assert.doesNotMatch(JSON.stringify(safe),/synthetic-private/);assert.equal(hooks,0);
+});
 
 test('post-publish native view mismatch records the actual safe failure code and preserves fail-closed recovery', async () => {
   const f = fixture({stalePublishRead:true});

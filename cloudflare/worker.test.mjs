@@ -8,6 +8,140 @@ const env = {PUBLIC_ORIGIN:'https://vision.feichuan.ltd', ORIGIN_URL:'https://or
 const serverRenderedEnv = {...env, ORIGIN_APP_PROFILE:'server-rendered', FRONTEND_RELEASE:'a'.repeat(40)};
 const nonceCsp = "default-src 'self'; script-src 'self' 'nonce-AbCdEf0123456789+/=='; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
+const shellHtml = '<!doctype html><html><head><link rel="stylesheet" href="/assets/app-fixture.css"></head><body><div id="app"></div><script type="module" src="/assets/app-fixture.js"></script></body></html>';
+function shellFixture(upstream = async () => { throw new Error('origin offline'); }) {
+  const calls = {origin:[], assets:[]};
+  const local = {...serverRenderedEnv, ASSETS:{async fetch(request) {
+    calls.assets.push(request);
+    const path = new URL(request.url).pathname;
+    if (path === '/') return new Response(request.method === 'HEAD' ? null : shellHtml,
+      {headers:{'Content-Type':'text/html; charset=utf-8','Set-Cookie':'other=never-export'}});
+    if (path === '/assets/app-fixture.js' || path === '/assets/app-fixture.css') {
+      return new Response(path.endsWith('.js') ? 'export const ready=true;' : 'body{color:teal}',
+        {headers:{'Content-Type':path.endsWith('.js')?'text/javascript':'text/css'}});
+    }
+    return new Response('missing', {status:404});
+  }}};
+  const fetch = async (url, options) => { calls.origin.push({url:String(url),options}); return upstream(url,options); };
+  const request = (path='/', init={}) => new Request(`${env.PUBLIC_ORIGIN}${path}`,
+    {...init,headers:{Accept:'text/html',...init.headers}});
+  return {local,calls,fetch,request};
+}
+
+test('independent shell cold navigation survives origin loss and its JS/CSS remain local', async () => {
+  const f=shellFixture(), original=globalThis.fetch;
+  globalThis.fetch=f.fetch;
+  try {
+    const response=await worker.fetch(f.request('/?return=private-value',{headers:{
+      Cookie:'smuggling_session=private-session',Authorization:'Bearer private-token',
+      'If-None-Match':'private-cache','CF-Access-Client-Secret':'spoofed',
+    }}),f.local);
+    assert.equal(response.status,200);
+    assert.equal(await response.text(),shellHtml);
+    assert.equal(response.headers.get('X-Class-Release'),serverRenderedEnv.FRONTEND_RELEASE);
+    assert.equal(response.headers.get('X-Class-App-Profile'),'vue');
+    assert.equal(response.headers.get('X-Class-Fallback'),'origin-unavailable');
+    assert.equal(response.headers.get('Cache-Control'),'no-store, no-transform');
+    assert.match(response.headers.get('Content-Security-Policy'),/script-src 'self'/);
+    assert.equal(response.headers.has('Set-Cookie'),false);
+    assert.equal(f.calls.assets[0].url,env.PUBLIC_ORIGIN+'/');
+    assert.deepEqual([...f.calls.assets[0].headers.keys()],['accept']);
+    for(const path of ['/assets/app-fixture.js','/assets/app-fixture.css']) {
+      const asset=await worker.fetch(new Request(env.PUBLIC_ORIGIN+path),f.local);
+      assert.equal(asset.status,200);assert.doesNotMatch(asset.headers.get('Content-Type'),/html/);
+    }
+    assert.equal(f.calls.origin.length,1);
+  } finally {globalThis.fetch=original;}
+});
+
+test('independent shell keeps deep navigation and HEAD local only during outages and recovers without stale content', async () => {
+  let healthy=false;
+  const f=shellFixture(async()=>healthy?new Response('<html>healthy Jinja</html>',{headers:{'Content-Type':'text/html','Content-Security-Policy':nonceCsp}}):Response.json({code:'HOME_UNAVAILABLE'},{status:503}));
+  const original=globalThis.fetch;globalThis.fetch=f.fetch;
+  try {
+    for(const path of ['/','/login?next=%2Fadmin','/admin','/admin/users?filter=enabled','/big-screen']){
+      const request=f.request(path),response=await worker.fetch(request,f.local);
+      assert.equal(response.status,200);assert.equal(await response.text(),shellHtml);
+      assert.equal(request.url,env.PUBLIC_ORIGIN+path);assert.equal(response.headers.get('Location'),null);
+    }
+    const head=await worker.fetch(f.request('/admin',{method:'HEAD'}),f.local);
+    assert.equal(head.status,200);assert.equal(await head.text(),'');
+    healthy=true;const recovered=await worker.fetch(f.request('/login'),f.local);
+    assert.equal(await recovered.text(),'<html>healthy Jinja</html>');
+    assert.equal(recovered.headers.get('X-Class-App-Profile'),'server-rendered');
+    assert.equal(recovered.headers.get('X-Class-Fallback'),null);assert.equal(f.calls.assets.length,6);
+  } finally {globalThis.fetch=original;}
+});
+
+test('independent shell accepts upstream HTML/JSON 5xx but never authentication, challenge, bad CSP or foreign redirect', async () => {
+  const original=globalThis.fetch;
+  try {
+    for(const status of [500,502,503,504,530]){
+      const f=shellFixture(async()=>new Response('unavailable',{status,headers:{'Content-Type':'text/html'}}));globalThis.fetch=f.fetch;
+      assert.equal((await worker.fetch(f.request(),f.local)).status,200);assert.equal(f.calls.assets.length,1);
+    }
+    for(const make of [()=>Response.json({detail:'Unauthorized'},{status:401}),()=>Response.json({detail:'Forbidden'},{status:403}),
+      ()=>new Response('challenge',{status:503,headers:{'cf-mitigated':'challenge'}}),
+      ()=>new Response(null,{status:302,headers:{Location:'https://other.invalid/'}}),
+      ()=>new Response('<html>unsafe</html>',{headers:{'Content-Type':'text/html'}})]){
+      const f=shellFixture(async()=>make());globalThis.fetch=f.fetch;
+      const response=await worker.fetch(f.request(),f.local);
+      assert.notEqual(response.status,200);assert.equal(f.calls.assets.length,0);
+    }
+  } finally {globalThis.fetch=original;}
+});
+
+test('independent shell bounds navigation timeout even when origin ignores abort and discards its late response', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  let finish,cancelled=0;const f=shellFixture(()=>new Promise(resolve=>{finish=resolve;})),original=globalThis.fetch;
+  globalThis.fetch=f.fetch;
+  try {
+    const pending=worker.fetch(f.request(),f.local);t.mock.timers.tick(2001);
+    const response=await pending;assert.equal(response.status,200);assert.equal(f.calls.origin.length,1);
+    finish(new Response(new ReadableStream({cancel(){cancelled++;}})));
+    await new Promise(resolve=>setImmediate(resolve));assert.equal(cancelled,1);
+    assert.equal(f.calls.assets.length,1);
+  } finally {globalThis.fetch=original;}
+});
+
+test('independent shell client cancellation never loads local content or retries the origin', async () => {
+  const controller=new AbortController(),f=shellFixture(()=>new Promise(()=>{})),original=globalThis.fetch;globalThis.fetch=f.fetch;
+  try {
+    const pending=worker.fetch(f.request('/',{signal:controller.signal}),f.local);controller.abort();
+    assert.equal((await pending).status,503);assert.equal(f.calls.assets.length,0);assert.equal(f.calls.origin.length,1);
+  } finally {globalThis.fetch=original;}
+});
+
+test('independent shell excludes API, WS, SSE, writes, non-HTML requests and missing static paths', async () => {
+  const f=shellFixture(),original=globalThis.fetch;globalThis.fetch=f.fetch;
+  try {
+    for(const [path,init] of [['/api/health',{}],['/api/chat',{method:'POST',headers:{Origin:env.PUBLIC_ORIGIN}}],
+      ['/ws/office',{headers:{Origin:env.PUBLIC_ORIGIN,Upgrade:'websocket'}}],['/api/events',{headers:{Accept:'text/event-stream'}}],
+      ['/static/missing.js',{}],['/admin/missing.css',{}],['/',{headers:{Accept:'application/json'}}],['/login',{method:'POST'}]]){
+      const response=await worker.fetch(f.request(path,init),f.local);assert.notEqual(response.status,200);
+      assert.match(response.headers.get('Content-Type'),/application\/json/);
+    }
+    assert.equal(f.calls.assets.length,0);
+    for(const path of ['/assets/missing.js','/assets/missing.css']){
+      const response=await worker.fetch(f.request(path),f.local);assert.equal(response.status,404);
+      assert.doesNotMatch(await response.text(),/<html|id="app"/);
+    }
+    f.local.ASSETS.fetch=async()=>new Response(shellHtml,{headers:{'Content-Type':'text/html'}});
+    assert.equal((await worker.fetch(f.request('/assets/missing.js'),f.local)).status,404);
+  } finally {globalThis.fetch=original;}
+});
+
+test('independent shell missing, failed or challenged Assets stays unavailable without forwarding visitor data', async () => {
+  const f=shellFixture(),original=globalThis.fetch;globalThis.fetch=f.fetch;
+  try {
+    for(const local of [{...f.local,ASSETS:undefined},{...f.local,FRONTEND_RELEASE:undefined},
+      {...f.local,ASSETS:{fetch:async()=>new Response(shellHtml,{headers:{'Content-Type':'text/html','cf-mitigated':'challenge'}})}},
+      {...f.local,ASSETS:{fetch:async()=>{throw new Error('unavailable');}}}]){
+      assert.equal((await worker.fetch(f.request(),local)).status,503);
+    }
+  } finally {globalThis.fetch=original;}
+});
+
 test('namespace matching never treats /apix as /api', () => {
   assert.equal(namespace('/api', 'api'), true);
   assert.equal(namespace('/api/me', 'api'), true);
