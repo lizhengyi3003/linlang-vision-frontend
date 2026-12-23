@@ -252,14 +252,27 @@ export const alertLabels: Record<string, string> = {
 export const stateLabels: Record<string, string> = {
   online: '在线', offline: '离线', connecting: '连接中', connected: '已接入',
   ready: '已就绪', loading: '加载中', error: '异常', mode_changed: '已切换模式',
-  unknown: '待确认', unavailable: '不可用', reachable: '可达', unreachable: '不可达',
+  awaiting_frame: '等待画面', unknown: '待确认', unavailable: '不可用', reachable: '可达', unreachable: '不可达',
 }
 
 export type RecognitionMode = 'face' | 'object'
-export const modeLabels: Record<RecognitionMode, string> = { face: '人脸识别', object: '物体识别' }
+export const modeLabels: Record<string, string> = { face: '人脸识别', object: '物体识别', unknown: '未知识别模式' }
+export function modeLabel(mode: unknown): string {
+  return typeof mode === 'string' ? modeLabels[mode] ?? '未知识别模式' : '未知识别模式'
+}
+export function formatCandidateScore(score: unknown): string {
+  return typeof score === 'number' && Number.isFinite(score) ? score.toFixed(3) : '—'
+}
+
+export type PersonnelKind = 'person_type' | 'department' | 'position' | 'tag'
+export interface PersonnelTerm { id: string; kind: PersonnelKind; name: string; parent_id: string | null; enabled: boolean; selectable: boolean }
+export type PersonnelDictionaries = Record<PersonnelKind, PersonnelTerm[]>
+export interface PersonnelInput { external_code: string | null; person_type_id: string | null; department_id: string | null; position_id: string | null; tag_ids: string[] }
+export interface PersonnelProfile extends PersonnelInput { person_type: PersonnelTerm | null; department: PersonnelTerm | null; position: PersonnelTerm | null; tags: PersonnelTerm[] }
+export interface SubjectRecord { id: string; code: string; label: string; notes: string; enabled: boolean; mode: RecognitionMode; active_revision: number | null; updated_at: number; personnel?: PersonnelProfile | null }
 
 export interface User { id: string; username: string; role: string; role_id: string; permissions: string[] }
-export interface Face { status: string; message: string; box?: number[]; code?: string; label?: string; score?: number; detector_label?: string }
+export interface Face { status: string; message: string; box?: number[]; code?: string; label?: string; score?: number | null; detector_label?: string }
 export interface Camera {
   id: string; state: string; vision: string; frame_version: number; faces: Face[]; detections: Face[];
   mode: RecognitionMode; models: Record<RecognitionMode, string>;
@@ -269,6 +282,7 @@ export interface Camera {
 }
 export interface Counts { pending: number; confirmed: number; dismissed: number }
 export interface Alert {
-  id: string; code: string; label: string; score: number; camera_id: string; revision: number; mode: RecognitionMode;
+  id: string; code: string; label: string; score?: number | null; camera_id: string; revision: number; mode: RecognitionMode | 'unknown' | (string & {});
   state: string; review_note: string; reviewed_at: number | null; created_at: number
+  identity_match?: boolean
 }

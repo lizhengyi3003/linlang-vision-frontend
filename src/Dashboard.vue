@@ -4,10 +4,12 @@ import {
   Activity, Aperture, ArrowDownRight, Camera as CameraIcon, ChevronRight, CircleAlert, Clock4, Gauge,
   History, ImagePlus, Play, Plus, Radio, ScanFace, Siren, Square, VideoOff, X,
 } from 'lucide-vue-next'
-import { api as baseApi, apiBlob, businessReady, connection, ensureAvailable, errorText, formatTime, json, localDate, modeLabels, RequestScope, stateLabels } from './api'
+import { api as baseApi, apiBlob, businessReady, connection, ensureAvailable, errorText, formatCandidateScore, formatTime, json, localDate, modeLabel, modeLabels, RequestScope, stateLabels } from './api'
 import type { ApiOptions } from './api'
 import type { Alert, Camera, Counts, RecognitionMode } from './api'
 import type { CameraControl } from './camera'
+import { newSubjectDraft, subjectPayload, usePersonnelDictionaries } from './personnel'
+import SubjectFields from './SubjectFields.vue'
 
 interface RecordOption { id: string; code: string; label: string; mode: RecognitionMode }
 const props = defineProps<{ camera: Camera | null; counts: Counts | null; canPublish: boolean; canEnroll: boolean; control: CameraControl; liveFresh: boolean }>()
@@ -32,7 +34,7 @@ let lastPreviewStart = -Infinity
 let lastPreviewVersion = -1
 const recent = ref<Alert[]>([])
 const history = ref<{ id: string; state: string; created_at: number;
-  metrics: { mode?: RecognitionMode; processed: number; fps: number; dropped: number; p95_ms: number | null } }[]>([])
+  metrics: { mode?: RecognitionMode | 'unknown' | (string & {}); processed?: number; fps?: number | null; dropped?: number | null; p95_ms?: number | null } }[]>([])
 const selection = ref<'live' | 'history'>('live')
 const historyError = ref('')
 const historyStart = ref('')
@@ -46,12 +48,13 @@ const enrollMessage = ref('')
 const enrollMode = ref<'existing' | 'new'>('existing')
 const enrollRecords = ref<RecordOption[]>([])
 const selectedRecord = ref('')
-const newRecord = ref({ code: '', label: '', notes: '', mode: 'face' as RecognitionMode })
-const activeMode = computed(() => props.camera?.mode ?? 'face')
+const newRecord = ref(newSubjectDraft())
+const dictionaries = usePersonnelDictionaries(() => props.canEnroll && enrollOpen.value && enrollMode.value === 'new')
+const activeMode = computed(() => props.camera?.mode === 'face' || props.camera?.mode === 'object' ? props.camera.mode : undefined)
 const detections = computed(() => previewCamera.value?.detections ?? previewCamera.value?.faces ?? [])
 const online = computed(() => businessReady.value && props.liveFresh && props.camera?.state === 'online')
 const previewWanted = computed(() => online.value && connection.visible && !connection.revalidating && selection.value === 'live')
-const modelState = computed(() => connection.phase === 'ready' ? connection.status.models[activeMode.value] : 'unknown')
+const modelState = computed(() => connection.phase === 'ready' && activeMode.value ? connection.status.models[activeMode.value] : 'unknown')
 const session = computed(() => online.value ? props.camera : props.camera?.last_session)
 const range = computed(() => {
   const source = props.camera
@@ -59,7 +62,7 @@ const range = computed(() => {
 })
 const total = computed(() => props.counts ? Object.values(props.counts).reduce((a, b) => a + b, 0) : 0)
 const metrics = computed(() => [
-  { label: '分析帧率', value: online.value ? props.camera?.fps?.toFixed(1) ?? '0.0' : '—',
+  { label: '分析帧率', value: online.value ? props.camera?.fps == null ? '—' : props.camera.fps.toFixed(1) : '—',
     unit: 'FPS', icon: Activity, accent: 'teal', note: '最近 10 秒' },
   { label: '分析延迟', value: props.liveFresh ? session.value?.p95_ms ?? '—' : '—', unit: 'ms', icon: Gauge, accent: 'blue', note: '会话 P95' },
   { label: '掉帧', value: props.liveFresh ? session.value?.dropped ?? '—' : '—', unit: '帧', icon: ArrowDownRight, accent: 'violet', note: '当前或最近会话' },
@@ -147,7 +150,7 @@ async function openLiveAdd() {
   enrollError.value = ''
   enrollMessage.value = ''
   enrollOpen.value = true
-  newRecord.value.mode = activeMode.value
+  newRecord.value = newSubjectDraft(undefined, activeMode.value)
   enrollMode.value = 'existing'
   try {
     enrollRecords.value = await api<RecordOption[]>('/api/subjects')
@@ -173,10 +176,11 @@ async function saveLiveAdd() {
   enrollMessage.value = ''
   let created: RecordOption | null = null
   try {
+    const payload = enrollMode.value === 'new' ? subjectPayload(newRecord.value, false, dictionaries.ready.value) : null
     const file = await currentFrame()
     let recordId = selectedRecord.value
     if (enrollMode.value === 'new') {
-      created = await api<RecordOption>('/api/subjects', json('POST', newRecord.value))
+      created = await api<RecordOption>('/api/subjects', json('POST', payload!))
       recordId = created.id
     }
     if (!recordId) throw new Error('请先选择识别档案')
@@ -221,7 +225,7 @@ onBeforeUnmount(() => { scope.cancel(); historyGeneration += 1; historyControlle
           :class="{ selected: activeMode === item }" :aria-pressed="activeMode === item" :disabled="changingMode"
           @click="chooseMode(item)">{{ modeLabels[item] }}</button>
       </div>
-      <span v-else class="status-tag">{{ modeLabels[activeMode] }}</span>
+      <span v-else class="status-tag">{{ modeLabel(activeMode) }}</span>
       <div class="status-tag" :class="modelState === 'ready' ? 'good' : modelState === 'error' ? 'danger' : 'muted'">
         <span class="status-dot"></span> 推理服务{{ stateLabels[modelState] }}
       </div>
@@ -266,7 +270,7 @@ onBeforeUnmount(() => { scope.cancel(); historyGeneration += 1; historyControlle
             <ScanFace :size="16" />
             <span v-for="(face, index) in detections" :key="index">
               {{ face.code ? face.code + ' · ' + face.message : face.message }}
-              <b v-if="face.score !== undefined">{{ face.score.toFixed(3) }}</b>
+              <b v-if="face.score !== undefined && face.score !== null">{{ formatCandidateScore(face.score) }}</b>
             </span>
           </div>
         </div>
@@ -297,10 +301,10 @@ onBeforeUnmount(() => { scope.cancel(); historyGeneration += 1; historyControlle
         <div v-else-if="!history.length" class="empty"><History :size="27" /><span>此时间段暂无运行记录</span></div>
         <table v-if="history.length"><thead><tr><th>时间</th><th>状态</th><th>识别模式</th><th>分析帧</th><th>帧率</th><th>掉帧</th><th>P95 延迟</th></tr></thead>
           <tbody><tr v-for="row in history" :key="row.id">
-            <td>{{ formatTime(row.created_at) }}</td><td>{{ stateLabels[row.state] }}</td>
-            <td>{{ modeLabels[row.metrics.mode ?? 'face'] }}</td>
-            <td>{{ row.metrics.processed }}</td><td>{{ row.metrics.fps }} FPS</td>
-            <td>{{ row.metrics.dropped }}</td><td>{{ row.metrics.p95_ms === null ? '—' : row.metrics.p95_ms + ' ms' }}</td>
+            <td>{{ formatTime(row.created_at) }}</td><td>{{ stateLabels[row.state] ?? '待确认' }}</td>
+            <td>{{ modeLabel(row.metrics.mode) }}</td>
+            <td>{{ row.metrics.processed ?? '—' }}</td><td>{{ row.metrics.fps == null ? '—' : row.metrics.fps + ' FPS' }}</td>
+            <td>{{ row.metrics.dropped == null ? '—' : row.metrics.dropped }}</td><td>{{ row.metrics.p95_ms == null ? '—' : row.metrics.p95_ms + ' ms' }}</td>
           </tr></tbody>
         </table>
       </div>
@@ -319,14 +323,14 @@ onBeforeUnmount(() => { scope.cancel(); historyGeneration += 1; historyControlle
           <button v-for="alert in recent" :key="alert.id" type="button" @click="emit('open-alerts')">
             <span class="alarm-icon"><Siren :size="16" /></span>
             <span><b>{{ alert.code }} · {{ alert.label }}</b><small>{{ formatTime(alert.created_at, true) }}</small></span>
-            <span class="score">{{ alert.score.toFixed(3) }}</span>
+            <span class="score">{{ formatCandidateScore(alert.score) }}</span>
           </button>
         </div>
       </section>
       <section class="card session-card">
         <div class="section-head"><div class="section-title"><Clock4 :size="18" /><h2>采集会话</h2></div></div>
         <dl><div><dt>信号源</dt><dd>笔记本摄像头</dd></div>
-          <div><dt>连接状态</dt><dd><span class="status-dot" :class="{ green: online }"></span>{{ props.liveFresh ? stateLabels[camera?.state ?? 'unknown'] : '待确认 / 已过期' }}</dd></div>
+          <div><dt>连接状态</dt><dd><span class="status-dot" :class="{ green: online }"></span>{{ props.liveFresh ? stateLabels[camera?.state ?? 'unknown'] ?? stateLabels.unknown : '待确认 / 已过期' }}</dd></div>
           <div><dt>已分析帧</dt><dd>{{ props.liveFresh ? session?.processed ?? '—' : '—' }} 帧</dd></div></dl>
       </section>
       <section v-if="canEnroll" class="card live-add-card">
@@ -359,22 +363,17 @@ onBeforeUnmount(() => { scope.cancel(); historyGeneration += 1; historyControlle
         <label v-if="enrollMode === 'existing'">目标档案
           <select v-model="selectedRecord" :disabled="enrollBusy || !enrollRecords.length" required>
             <option value="" disabled>请选择档案</option>
-            <option v-for="row in enrollRecords" :key="row.id" :value="row.id">{{ row.code }} · {{ row.label }}（{{ modeLabels[row.mode] }}）</option>
+            <option v-for="row in enrollRecords" :key="row.id" :value="row.id">{{ row.label }} · {{ row.code }}（{{ modeLabels[row.mode] }}）</option>
           </select>
         </label>
         <template v-else>
-          <label>档案编号<input v-model.trim="newRecord.code" required maxlength="32" pattern="[A-Za-z0-9][A-Za-z0-9_\-]*" placeholder="例如 DEMO-01" :disabled="enrollBusy" /></label>
-          <label>别名<input v-model.trim="newRecord.label" required maxlength="80" :disabled="enrollBusy" /></label>
-          <label>识别模式<select v-model="newRecord.mode" :disabled="enrollBusy">
-            <option value="face">人脸识别</option><option value="object">物体识别</option>
-          </select></label>
-          <label>备注<textarea v-model="newRecord.notes" rows="2" maxlength="2000" :disabled="enrollBusy" /></label>
+          <SubjectFields v-model="newRecord" :creating="true" :show-enabled="false" :dictionaries="dictionaries.data.value" :dictionaries-ready="dictionaries.ready.value" :dictionary-error="dictionaries.error.value" :loading="dictionaries.loading.value" :disabled="enrollBusy" @retry="dictionaries.load(true)" />
         </template>
         <p class="feedback">点击确认时会采集一张当前画面，并作为参考图片保存。</p>
         <p v-if="enrollError" class="feedback error" role="alert">{{ enrollError }}</p>
         <div class="actions">
           <button class="button" type="button" :disabled="enrollBusy" @click="enrollOpen = false">取消</button>
-          <button class="button primary" type="submit" :disabled="enrollBusy || !online || (enrollMode === 'existing' && !enrollRecords.length)">
+          <button class="button primary" type="submit" :disabled="enrollBusy || !online || (enrollMode === 'existing' && !enrollRecords.length) || (enrollMode === 'new' && newRecord.mode === 'face' && !dictionaries.ready.value)">
             <Plus :size="16" />{{ enrollBusy ? '正在保存…' : '采集并添加' }}
           </button>
         </div>

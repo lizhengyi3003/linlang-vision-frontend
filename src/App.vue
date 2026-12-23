@@ -105,6 +105,7 @@ const homeCounts = computed<HomeCountsSummary>(() => {
 })
 const authLabel = computed(() => connection.locked ? '本机已锁定' : connection.revalidating ? '正在重新核验会话权限' : connection.auth === 'forbidden' ? '账号访问被拒绝' : connection.auth === 'unknown' ? '登录状态尚未确认' : '')
 function can(key: string) { return user.value?.permissions.includes(key) ?? false }
+const canManageDictionaries = computed(() => can('subjects.read') && can('subjects.write') && can('accounts.manage'))
 function requestToken(): RequestToken {
   return { actor: user.value?.id ?? null, epoch: authorityEpoch, generation: connection.generation, identity: identityVersion.value }
 }
@@ -515,7 +516,7 @@ onBeforeUnmount(() => {
         <Dashboard :key="'dashboard:' + identityVersion" :live-fresh="realtimeFresh" v-else-if="page === 'dashboard'" :camera="camera" :counts="can('alerts.read') && countsReady ? counts : null"
           :can-publish="can('camera.publish')" :can-enroll="can('subjects.read') && can('subjects.write')"
           :control="control" @open-alerts="navigate('alerts')" />
-        <Records :key="'records:' + identityVersion" v-else-if="page === 'records'" :editable="can('subjects.write')" />
+        <Records :key="'records:' + identityVersion" v-else-if="page === 'records'" :editable="can('subjects.write')" :can-manage-dictionaries="canManageDictionaries" />
         <Alerts :key="'alerts:' + identityVersion + ':' + connection.refreshVersion" v-else-if="page === 'alerts' && countsReady" :counts="counts" :can-review="can('alerts.review')" />
         <div v-else-if="page === 'alerts'" class="card empty" role="status">告警汇总尚未加载或暂不可用，正在核对状态。</div>
         <Assistant :key="'assistant:' + identityVersion" v-else-if="page === 'assistant'" :can-attach="can('subjects.read')"
