@@ -895,6 +895,41 @@ test('the real initial template renders a public shell without waiting for any A
   } finally {env.restore();}
 });
 
+test('cold public shell renders navigation, useful module cards and unknown status with no invented identity or counts', async () => {
+  const env = environment(() => {throw new Error('SSR must not request anything');});
+  try {
+    location.hash = '';
+    const loaded = await modules(), App = await loaded.component('App.vue', true);
+    const html = await renderToString(Vue.createSSRApp(App));
+    assert.match(html, /class="shell/);
+    assert.match(html, /aria-label="主菜单"/);
+    assert.match(html, /data-public-module="records"/);
+    assert.match(html, /data-public-module="assistant"/);
+    assert.match(html, /data-public-module="office"/);
+    assert.match(html, /登录后核验权限/);
+    assert.match(html, /登录分析台/);
+    assert.doesNotMatch(html, /data-metric=|test-admin|服务已恢复|class="service-cover"/);
+    assert.equal(env.calls.length, 0);
+  } finally {env.restore();}
+});
+
+test('offline public navigation and repeated module selection only probe status without any business write or media', async () => {
+  const env = environment(path => path === '/_service/status' ? json(offline()) : Promise.reject(new Error('business must remain idle')));
+  let mounted;
+  try {
+    const loaded = await modules();
+    mounted = mount(await loaded.component('App.vue'));
+    await flush();
+    for (const target of ['records', 'assistant', 'screening-history', 'office', 'home']) {
+      mounted.state.navigate(target); await flush();
+      assert.equal(mounted.state.navState.accepted.hash, '#' + target);
+    }
+    assert.equal(mounted.state.user, null); assert.equal(loaded.api.connection.auth, 'unknown');
+    assert.ok(env.calls.length); assert.ok(env.calls.every(call => call.path === '/_service/status'));
+    assert.equal(env.events.length, 0); assert.equal(env.sockets.length, 0); assert.equal(env.mediaRequests.length, 0);
+  } finally {mounted?.unmount(); env.restore();}
+});
+
 test('the real Records template shows unavailable data without opening its editor', async () => {
   const env = environment(() => new Promise(() => {}));
   try {
