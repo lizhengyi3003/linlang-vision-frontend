@@ -2,6 +2,7 @@ import {validStatus} from './release-safety.mjs';
 
 const ORIGIN='https://vision.feichuan.ltd';
 const SHA=/^[a-f0-9]{40}$/;
+const UUID=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const STATIC_BODY_LIMIT=2*1024*1024;
 const STATIC_BODY_TOTAL_LIMIT=4*1024*1024;
 export const OPERATOR_CONFIRMATION_TIMEOUT_MS=15*60*1000;
@@ -10,6 +11,7 @@ const browserCodes=new Set(['UNCLASSIFIED','BROWSER_CHALLENGE_REJECTED','BROWSER
   'BROWSER_RESPONSE_TIMEOUT','BROWSER_RESPONSE_NOT_VERIFIED','BROWSER_PAGE_SCRIPT_ERROR',
   'BROWSER_ASSETS_NOT_VERIFIED','BROWSER_CHECK_FAILED','BROWSER_OPERATOR_REJECTED',
   'BROWSER_PROFILE_INVALID','BROWSER_PROFILE_MISMATCH','BROWSER_SERVER_RENDERED_NOT_VERIFIED',
+  'BROWSER_SHELL_NOT_VERIFIED','BROWSER_RECOVERY_BASELINE_INVALID',
   'AGENT_APPROVAL_INVALID','AGENT_APPROVAL_MODE_INVALID','AGENT_APPROVAL_CONFIGURATION_INVALID',
   'AGENT_APPROVAL_CAPABILITY_MISSING','AGENT_APPROVAL_PIN_MISMATCH','AGENT_APPROVAL_ALREADY_USED',
   'AGENT_APPROVAL_CANCELLED','AGENT_APPROVAL_TIMEOUT','AGENT_APPROVAL_EXPIRED_OR_FOREIGN',
@@ -137,10 +139,18 @@ function configuredBrowserProfile(environment){
   let descriptor;try{descriptor=Object.getOwnPropertyDescriptor(environment,'CLASS_RELEASE_BROWSER_PROFILE');}
   catch{fail('BROWSER_PROFILE_INVALID');}
   if(!descriptor)return 'vue';
-  if(!('value'in descriptor)||!['vue','server-rendered'].includes(descriptor.value))fail('BROWSER_PROFILE_INVALID');
+  if(!('value'in descriptor)||!['vue','server-rendered','server-rendered-shell'].includes(descriptor.value))fail('BROWSER_PROFILE_INVALID');
   return descriptor.value;
 }
-function selectBrowserProfile(configured,purpose,marker){
+function selectBrowserProfile(configured,purpose,marker,fallback){
+  // Hybrid acceptance is explicit. A Vue response cannot masquerade as the
+  // server-rendered application, and legacy/default profiles stay unchanged.
+  if(fallback!==null&&fallback!==undefined&&configured!=='server-rendered-shell')fail('BROWSER_PROFILE_MISMATCH');
+  if(configured==='server-rendered-shell'){
+    if(marker==='vue'&&fallback==='origin-unavailable')return 'vue-fallback';
+    if(fallback!==null&&fallback!==undefined)fail('BROWSER_PROFILE_MISMATCH');
+    configured='server-rendered';
+  }
   if(configured==='server-rendered'){
     if(purpose==='preflight'||purpose==='rollback'){
       if(marker===undefined||marker===null||marker==='vue')return 'vue';
@@ -153,6 +163,16 @@ function selectBrowserProfile(configured,purpose,marker){
   if(marker==='server-rendered')fail('BROWSER_PROFILE_MISMATCH');
   if(marker!==undefined&&marker!==null&&marker!=='vue')fail('BROWSER_PROFILE_MISMATCH');
   return 'vue';
+}
+function safeShellCsp(value){
+  if(typeof value!=='string'||value.length>8192)return false;
+  const directives=new Map();
+  for(const raw of value.split(';')){
+    const parts=raw.trim().split(/\s+/);if(!parts[0])continue;
+    const key=parts.shift().toLowerCase();if(directives.has(key))return false;directives.set(key,parts.join(' '));
+  }
+  return directives.get('script-src')==="'self'"&&!directives.has('script-src-elem')&&!directives.has('script-src-attr')
+    &&['object-src','base-uri','frame-ancestors'].every(key=>directives.get(key)==="'none'");
 }
 function verifyLoginContent(value){
   return value?.form_id==='loginForm'&&value.username_field===true&&value.password_field===true
@@ -181,11 +201,11 @@ export function createBrowserReleaseVerifier({chromium,confirm,environment=proce
     || typeof onDiagnostic!=='function' || typeof getOperatorState!=='function'
     || !Number.isFinite(timeoutMs) || timeoutMs<=0 || !Number.isFinite(timeoutMs*2+OPERATOR_CONFIRMATION_TIMEOUT_MS)
     || !Number.isFinite(intervalMs) || intervalMs<=0) throw new TypeError('Invalid browser verifier');
-  return async function verify({origin,sha,purpose='promotion'}) {
+  return async function verify({origin,sha,purpose='promotion',previousDeploymentId}) {
     if(origin!==ORIGIN || !textMatches(SHA,sha) || !['promotion','rollback','preflight','independent-review'].includes(purpose)) fail('BROWSER_TARGET_REJECTED');
     let browser,context,page,challengeSeen=false,pageErrors=0;
-    let assetChecks=[],serverStaticChecks=[],serverStaticBytes=0,generation=0,headerFailure=false,activeProfile='vue';
-    let serverRenderedChecks=null;
+    let assetChecks=[],serverStaticChecks=[],serverStaticBytes=0,vueAssetBytes=0,generation=0,headerFailure=false,activeProfile='vue';
+    let serverRenderedChecks=null,shellChecks=null;
     const responseChecks=new Set();
     const started=now();
     // The overall ceiling is fixed once. Machine checks before and after the
@@ -209,6 +229,11 @@ export function createBrowserReleaseVerifier({chromium,confirm,environment=proce
     const remaining=()=>Math.max(1,Math.min(20000,deadline-now()));
     try {
       const requestedProfile=configuredBrowserProfile(environment);
+      let recovery;try{recovery=Object.getOwnPropertyDescriptor(environment,'CLASS_RELEASE_RECOVERY_BASELINE');}
+      catch{fail('BROWSER_RECOVERY_BASELINE_INVALID');}
+      if(recovery&&(!('value'in recovery)||!textMatches(UUID,recovery.value)||requestedProfile!=='server-rendered-shell'))fail('BROWSER_RECOVERY_BASELINE_INVALID');
+      if(previousDeploymentId!==undefined&&(!textMatches(UUID,previousDeploymentId)||previousDeploymentId!==recovery?.value))fail('BROWSER_RECOVERY_BASELINE_INVALID');
+      const allowDegraded=Boolean(recovery&&previousDeploymentId===recovery.value&&['preflight','rollback'].includes(purpose));
       emit('progress');
       browser=await chromium.launch({channel:'msedge',headless:false,env:safeEnvironment(environment)});
       at('context');
@@ -232,7 +257,7 @@ export function createBrowserReleaseVerifier({chromium,confirm,environment=proce
           const request=response.request(),kind=request.resourceType();
           const resource=new URL(response.url());
           if(resource.origin!==ORIGIN)return;
-          if(requestedProfile==='server-rendered'&&resource.pathname.startsWith('/static/')
+          if(requestedProfile.startsWith('server-rendered')&&resource.pathname.startsWith('/static/')
             &&(resource.pathname==='/static/vendor/bootstrap.bundle.min.js'||resource.pathname==='/static/js/base.js'
               ||(kind==='stylesheet'&&resource.pathname.endsWith('.css')))){
             const expected=resource.pathname==='/static/vendor/bootstrap.bundle.min.js'
@@ -253,8 +278,15 @@ export function createBrowserReleaseVerifier({chromium,confirm,environment=proce
           }
           if(!['script','stylesheet'].includes(kind) || !resource.pathname.startsWith('/assets/'))return;
           const type=await response.headerValue('content-type')||'';
-          const valid=response.status()===200 && !request.redirectedFrom()
+          let valid=response.status()===200 && !request.redirectedFrom()
             && (kind==='stylesheet'?/^text\/css(?:;|$)/i.test(type):/^(?:application|text)\/(?:javascript|ecmascript)(?:;|$)/i.test(type));
+          if(valid&&requestedProfile==='server-rendered-shell'){
+            const length=await response.headerValue('content-length');
+            if(length===null||!/^\d+$/.test(length)||Number(length)>STATIC_BODY_LIMIT)fail('BROWSER_ASSETS_NOT_VERIFIED');
+            const body=await response.body(),bytes=body?.byteLength??-1;
+            valid=body instanceof Uint8Array&&bytes>0&&bytes<=STATIC_BODY_LIMIT&&vueAssetBytes+bytes<=STATIC_BODY_TOTAL_LIMIT;
+            if(valid&&observedGeneration===generation)vueAssetBytes+=bytes;
+          }
           if(observedGeneration===generation)assetChecks.push(valid);
         })().catch(error=>{headerFailure=true;emit('attempt-failure',{stage:'response-drain',original:safeOriginalError(error)});});
         responseChecks.add(observation);
@@ -276,7 +308,7 @@ export function createBrowserReleaseVerifier({chromium,confirm,environment=proce
         if(now()>=deadline) fail('BROWSER_CHECK_TIMEOUT');
         at('response-drain');
         await drainResponses();
-        generation++;assetChecks=[];serverStaticChecks=[];serverStaticBytes=0;
+        generation++;assetChecks=[];serverStaticChecks=[];serverStaticBytes=0;vueAssetBytes=0;serverRenderedChecks=null;shellChecks=null;
         at('navigation');
         const response=await page.goto(rootUrl,{waitUntil:'commit',timeout:remaining()});
         if(!response) fail('BROWSER_ROOT_NOT_VERIFIED');
@@ -285,13 +317,32 @@ export function createBrowserReleaseVerifier({chromium,confirm,environment=proce
         if(mitigation==='challenge') challengeSeen=true;
         const rootResponse={status:response.status(),media:(await response.headerValue('content-type')||'').split(';')[0].trim().toLowerCase(),
           release:await response.headerValue('x-class-release'),profile:await response.headerValue('x-class-app-profile'),
+          fallback:await response.headerValue('x-class-fallback'),cspText:await response.headerValue('content-security-policy'),
           csp:Boolean((await response.headerValue('content-security-policy'))?.trim()),
           challenge:mitigation,url:response.url(),redirected:Boolean(response.request().redirectedFrom()),request:response.request()};
         observed={root_status:rootResponse.status,root_media:rootResponse.media==='text/html'?'html':'other',
           root_release_matches:rootResponse.release===sha,root_csp_present:rootResponse.csp,root_redirected:rootResponse.redirected};
-        activeProfile=selectBrowserProfile(requestedProfile,purpose,rootResponse.profile);
+        if(allowDegraded&&[502,503,504,530].includes(rootResponse.status)&&rootResponse.media==='application/json'
+          &&!rootResponse.redirected&&rootResponse.url===rootUrl&&(rootResponse.release===null||rootResponse.release===sha)){
+          if(challengeSeen)fail('BROWSER_CHALLENGE_REJECTED');
+          await page.waitForFunction(()=>document.readyState==='complete',null,{timeout:remaining()});
+          const gatewayCode=await page.evaluate(()=>{
+            const text=document.body?.textContent;if(typeof text!=='string'||text.length>4096)return null;
+            try{const data=JSON.parse(text);return ['HOME_UNAVAILABLE','GATEWAY_TIMEOUT'].includes(data.code)?data.code:null;}catch{return null;}
+          },{kind:'gateway-error'});
+          if(!['HOME_UNAVAILABLE','GATEWAY_TIMEOUT'].includes(gatewayCode))fail('BROWSER_ROOT_NOT_VERIFIED');
+          const health=await probeStatus();
+          if(health.home!=='unreachable'||health.api!=='unavailable')fail('BROWSER_STATUS_NOT_VERIFIED');
+          if(pageErrors!==0)fail('BROWSER_PAGE_SCRIPT_ERROR');
+          // This observes a failed previous baseline. It verifies neither its
+          // old HTML/release header nor a candidate, and cannot approve review.
+          return {...health,baseline_observation:{kind:'origin-unavailable',deployment_id:previousDeploymentId,expected_release:sha,
+            root_status:rootResponse.status,gateway_code:gatewayCode,status_json:true,no_challenge:true,no_page_error:true,release_header_verified:false}};
+        }
+        activeProfile=selectBrowserProfile(requestedProfile,purpose,rootResponse.profile,rootResponse.fallback);
         if(activeProfile==='server-rendered')checkServerRenderedRoot(rootResponse,sha);
         else checkRoot(rootResponse,sha);
+        if(activeProfile==='vue-fallback'&&!safeShellCsp(rootResponse.cspText))fail('BROWSER_SHELL_NOT_VERIFIED');
         if(challengeSeen) fail('BROWSER_CHALLENGE_REJECTED');
         at('dom-ready');
         if(activeProfile==='server-rendered'){
@@ -349,6 +400,21 @@ export function createBrowserReleaseVerifier({chromium,confirm,environment=proce
           serverRenderedChecks={login_form:true,admin_protected:true,static_assets:true};
           await drainResponses();
         }else if(loaded.length<2 || loaded.some(success=>success!==true))fail('BROWSER_ASSETS_NOT_VERIFIED');
+        if(activeProfile==='vue-fallback'){
+          const shell=await page.evaluate(()=>({
+            public_shell:Boolean(document.querySelector('#app > .shell .public-workspace'))
+              &&document.querySelectorAll('#app [data-public-module]').length===12,
+            navigation:Boolean(document.querySelector('#app .sidebar nav[aria-label="主菜单"] button')),
+            login:Boolean(document.querySelector('#app input[type="password"]')),
+          }),{kind:'independent-shell'});
+          if(['public_shell','navigation','login'].some(key=>own(shell,key)!==true))fail('BROWSER_SHELL_NOT_VERIFIED');
+          shellChecks={public_shell:true,navigation:true,login:true};
+        }
+        const health=await probeStatus();
+        if(activeProfile==='vue-fallback'&&(health.home!=='unreachable'||health.api!=='unavailable'))fail('BROWSER_STATUS_NOT_VERIFIED');
+        return health;
+      }
+      async function probeStatus(){
         at('status-probe');const value=await page.evaluate(async statusUrl=>{
           const controller=new AbortController();
           let reader,timer;
@@ -432,12 +498,18 @@ export function createBrowserReleaseVerifier({chromium,confirm,environment=proce
         observed={...observed,page_error_count:pageErrors};
         if(pageErrors!==0)fail('BROWSER_PAGE_SCRIPT_ERROR');
       }
-      if(activeProfile==='server-rendered'&&pageErrors!==0)fail('BROWSER_PAGE_SCRIPT_ERROR');
+      if((activeProfile==='server-rendered'||activeProfile==='vue-fallback'||health.baseline_observation)&&pageErrors!==0)fail('BROWSER_PAGE_SCRIPT_ERROR');
+      if(health.baseline_observation){
+        emit('success');
+        return {verified:false,release:sha,...health,verification_method:'visible-edge-browser',operator_confirmed:false,
+          diagnostic_delivery_failed:diagnosticDeliveryFailed};
+      }
       const result={verified:true,release:sha,...health,verification_method:'visible-edge-browser',
         operator_confirmed:purpose==='promotion',confirmed_at:new Date(now()).toISOString()};
       if(purpose==='independent-review')result.review_checks={root_200:true,release_header:true,
         status_json:true,assets:true,no_challenge:true,no_page_error:pageErrors===0};
       if(serverRenderedChecks)result.server_rendered_checks=serverRenderedChecks;
+      if(shellChecks){result.shell_checks=shellChecks;result.site_profile='vue-fallback';result.backend_ready=false;}
       emit('success');
       result.diagnostic_delivery_failed=diagnosticDeliveryFailed;
       return result;

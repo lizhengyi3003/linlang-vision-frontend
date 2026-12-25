@@ -6,6 +6,8 @@ const originalFetch=globalThis.fetch;
 globalThis.fetch=()=>{throw new Error('REAL_NETWORK_FORBIDDEN');};
 after(()=>{globalThis.fetch=originalFetch;});
 const sha='a'.repeat(40),origin='https://vision.feichuan.ltd';
+const baselineId='11111111-1111-4111-8111-111111111111';
+const shellCsp="default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 const offline=()=>({site:'online',home:'unreachable',api:'unavailable',models:{face:'unknown',object:'unknown'},
   camera:'offline',checked_at:null,age_ms:null,stale:true});
 function fixture(options={}){
@@ -53,9 +55,11 @@ function fixture(options={}){
             name==='x-class-release'?sha:name==='x-class-app-profile'?'server-rendered':name==='content-security-policy'?"default-src 'self'":null};
       }
       for(const [kind,media] of [['script','application/javascript'],['stylesheet','text/css']]){
+        const bytes=new TextEncoder().encode('synthetic local asset '+kind);
         handlers.response?.({request:()=>({resourceType:()=>kind,redirectedFrom:()=>null}),
           url:()=>origin+'/assets/'+kind,status:()=>options.assetFailure?404:200,
-          headerValue:async name=>name==='content-type'?media:null});
+          body:async()=>options.emptyVueAsset?new Uint8Array():bytes,
+          headerValue:async name=>name==='content-type'?media:name==='content-length'?String(bytes.length):null});
       }
       const headers={'content-type':'text/html; charset=utf-8','x-class-release':options.old?'b'.repeat(40):sha,
         'content-security-policy':"default-src 'self'",...options.root};
@@ -63,6 +67,8 @@ function fixture(options={}){
     },
     async waitForFunction(){if(options.empty)throw new Error('Empty app shell');},
     async evaluate(_fn,arg){
+      if(arg?.kind==='gateway-error')return options.gatewayCode||'HOME_UNAVAILABLE';
+      if(arg?.kind==='independent-shell')return options.shellContent||{public_shell:true,navigation:true,login:true};
       if(arg===undefined)return options.login||{form_id:'loginForm',username_field:true,password_field:true,password_type:'password',
         submit_control:true,heading:true,body_content:true,inline_scripts_nonce:true,
         static_paths:['/static/vendor/bootstrap.bundle.min.js','/static/js/base.js','/static/css/site.css']};
@@ -81,6 +87,7 @@ function fixture(options={}){
   }};
   const environment={PATH:'safe-path',CLOUDFLARE_API_TOKEN:'fake-cf',GH_TOKEN:'fake-gh'};
   if(Object.hasOwn(options,'profile'))environment.CLASS_RELEASE_BROWSER_PROFILE=options.profile;
+  if(Object.hasOwn(options,'recoveryBaseline'))environment.CLASS_RELEASE_RECOVERY_BASELINE=options.recoveryBaseline;
   const verify=createBrowserReleaseVerifier({chromium,environment,
     now:()=>clock,sleep:async ms=>{clock+=ms;},timeoutMs:60000,intervalMs:20000,
     onDiagnostic:options.onDiagnostic,
@@ -89,6 +96,66 @@ function fixture(options={}){
       return options.confirm?options.confirm(request):options.confirmed!==false;}});
   return {state,verify,route:()=>route,advance:ms=>{clock+=ms;}};
 }
+
+test('independent shell browser explicitly verifies healthy Jinja and complete offline Vue without inventing backend readiness',async()=>{
+  const jinja=fixture({profile:'server-rendered-shell',serverRendered:true});
+  assert.equal((await jinja.verify({origin,sha,purpose:'independent-review'})).verified,true);
+  const f=fixture({profile:'server-rendered-shell',root:{'x-class-app-profile':'vue','x-class-fallback':'origin-unavailable','content-security-policy':shellCsp}});
+  const result=await f.verify({origin,sha,purpose:'independent-review'});
+  assert.equal(result.verified,true);assert.equal(result.home,'unreachable');assert.equal(result.api,'unavailable');
+  assert.equal(result.site_profile,'vue-fallback');assert.equal(result.backend_ready,false);
+  assert.deepEqual(result.shell_checks,{public_shell:true,navigation:true,login:true});
+  assert.equal(result.review_checks.no_page_error,true);assert.equal(f.state.prompts,0);
+});
+
+test('independent shell browser rejects unmarked, unsafe, incomplete or falsely healthy fallback',async()=>{
+  const root={'x-class-app-profile':'vue','x-class-fallback':'origin-unavailable','content-security-policy':shellCsp};
+  for(const options of [{root:{...root,'x-class-fallback':''}},{root:{...root,'content-security-policy':"script-src 'unsafe-inline'"}},
+    {shellContent:{public_shell:true,navigation:false,login:true}},{service:{data:{...offline(),home:'reachable',api:'ready'}}},
+    {assetFailure:true},{emptyVueAsset:true},{old:true},{pageErrorDuringStatus:true},{autoChallenge:true}]){
+    const f=fixture({profile:'server-rendered-shell',root,...options});
+    await assert.rejects(f.verify({origin,sha,purpose:'independent-review'}));assert.equal(f.state.prompts,0);
+  }
+  const normal=fixture({profile:'server-rendered',root});
+  await assert.rejects(normal.verify({origin,sha,purpose:'preflight'}));
+});
+
+test('degraded baseline is an explicit exact-deployment observation and never a verified page or approval',async()=>{
+  for(const purpose of ['preflight','rollback']){
+    const f=fixture({profile:'server-rendered-shell',recoveryBaseline:baselineId,status:503,root:{'content-type':'application/json'}});
+    const result=await f.verify({origin,sha,purpose,previousDeploymentId:baselineId});
+    assert.equal(result.verified,false);assert.equal(result.operator_confirmed,false);assert.equal(result.review_checks,undefined);
+    assert.deepEqual(result.baseline_observation,{kind:'origin-unavailable',deployment_id:baselineId,expected_release:sha,
+      root_status:503,gateway_code:'HOME_UNAVAILABLE',status_json:true,no_challenge:true,no_page_error:true,release_header_verified:false});
+    assert.equal(result.home,'unreachable');assert.equal(result.api,'unavailable');assert.equal(f.state.prompts,0);
+  }
+});
+
+test('degraded baseline never permits ordinary profiles, promotion, foreign targets, auth, challenge or script errors',async()=>{
+  for(const options of [{profile:'server-rendered'},{recoveryBaseline:undefined},{gatewayCode:'ORIGIN_AUTH_ERROR'},
+    {status:401},{redirected:true},{autoChallenge:true},{pageErrorDuringStatus:true},
+    {service:{data:{...offline(),home:'reachable',api:'ready'}}}]){
+    const f=fixture({profile:'server-rendered-shell',recoveryBaseline:baselineId,status:503,root:{'content-type':'application/json'},...options});
+    await assert.rejects(f.verify({origin,sha,purpose:'preflight',previousDeploymentId:baselineId}));
+  }
+  for(const purpose of ['promotion','independent-review']){
+    const f=fixture({profile:'server-rendered-shell',recoveryBaseline:baselineId,status:503,root:{'content-type':'application/json'}});
+    await assert.rejects(f.verify({origin,sha,purpose,previousDeploymentId:baselineId}));assert.equal(f.state.prompts,0);
+  }
+  const wrong=fixture({profile:'server-rendered-shell',recoveryBaseline:baselineId,status:503});
+  await assert.rejects(wrong.verify({origin,sha,purpose:'preflight',previousDeploymentId:'22222222-2222-4222-8222-222222222222'}));
+});
+
+test('independent shell observations reject getters and boxed recovery identity without executing hooks',async()=>{
+  let hooks=0;const hostile={get public_shell(){hooks++;throw new Error('synthetic-private-shell');}},boxed=new String(baselineId);
+  boxed.toJSON=()=>{hooks++;throw new Error('synthetic-private-identity');};
+  const root={'x-class-app-profile':'vue','x-class-fallback':'origin-unavailable','content-security-policy':shellCsp};
+  const f=fixture({profile:'server-rendered-shell',root,shellContent:hostile});
+  await assert.rejects(f.verify({origin,sha,purpose:'independent-review'}));
+  const bad=fixture({profile:'server-rendered-shell',recoveryBaseline:boxed});
+  await assert.rejects(bad.verify({origin,sha,purpose:'preflight',previousDeploymentId:baselineId}));
+  assert.equal(hooks,0);assert.equal(bad.state.launches,0);
+});
 
 test('15-minute confirmation: the human gets the full budget independently of the machine deadline',async()=>{
   let offered,preparationDelayed=false;const f=fixture({onDiagnostic:d=>{if(d.stage==='page'&&!preparationDelayed){preparationDelayed=true;f.advance(45000);}},

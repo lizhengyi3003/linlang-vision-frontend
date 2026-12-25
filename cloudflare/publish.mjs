@@ -23,6 +23,7 @@ class PublishFailure extends Error {
 }
 function failure(code, report) { return new PublishFailure(code, report); }
 const publicCodes=new Set(('UNCLASSIFIED BASELINE_CHANGED_BEFORE_PUBLISH BASELINE_CHANGED_DURING_BROWSER_PREFLIGHT '+
+  'ASSETS_BINDING_CONFLICT ASSETS_BINDING_NOT_PRESERVED RECOVERY_BASELINE_INVALID '+
   'BROWSER_PREFLIGHT_FAILED BROWSER_PROMOTION_REQUIRED CANDIDATE_NATIVE_CONFIGURATION_CHANGED CANDIDATE_OUTPUT_REQUIRED CLI_PREPARE_ONLY '+
   'CLOUDFLARE_API_FAILURE CLOUDFLARE_REDIRECT CLOUDFLARE_REQUEST_FAILED CONFIGURATION_CHANGED_DURING_CONFIRMATION '+
   'INHERITANCE_SOURCE_CHANGED INHERITANCE_SOURCE_RACED INVALID_ASSET_SESSION INVALID_BINDINGS_RESPONSE INVALID_DEPLOYMENT_ACK '+
@@ -40,6 +41,21 @@ const textMatches=(pattern,value)=>typeof value==='string'&&pattern.test(value);
 const ownItems=(value,limit)=>{const result=[],length=field(value,'length');
   if(Array.isArray(value)&&Number.isSafeInteger(length)&&length>=0)for(let index=0;index<Math.min(length,limit);index++)result.push(field(value,`${index}`));return result;};
 const copyText=(target,key,source,pattern)=>{const value=field(source,key);if(textMatches(pattern,value))target[key]=value;};
+function baselineObservation(value){
+  const id=field(value,'deployment_id'),release=field(value,'expected_release'),status=field(value,'root_status'),code=field(value,'gateway_code');
+  if(field(value,'kind')!=='origin-unavailable'||!textMatches(uuidPattern,id)||!textMatches(shaPattern,release)
+    ||![502,503,504,530].includes(status)||!['HOME_UNAVAILABLE','GATEWAY_TIMEOUT'].includes(code)
+    ||['status_json','no_challenge','no_page_error'].some(key=>field(value,key)!==true)||field(value,'release_header_verified')!==false)return null;
+  return {kind:'origin-unavailable',deployment_id:id,expected_release:release,root_status:status,gateway_code:code,
+    status_json:true,no_challenge:true,no_page_error:true,release_header_verified:false};
+}
+function degradedBaseline(value,release,deploymentId){
+  const observation=baselineObservation(field(value,'baseline_observation'));
+  return observation&&field(value,'verified')===false&&field(value,'operator_confirmed')===false
+    &&field(value,'verification_method')==='visible-edge-browser'&&field(value,'review_checks')===undefined
+    &&field(value,'release')===release&&field(value,'home')==='unreachable'&&field(value,'api')==='unavailable'
+    &&observation.expected_release===release&&observation.deployment_id===deploymentId?observation:null;
+}
 const reportStages=new Set(['create-native','verify-create-ack','verify-active-native','verify-public-release','recheck-active-native',
   'ownership','restore-request','restore-ack-parse','restore-active-read','restore-active-match','verify-version-bindings',
   'verify-previous-public-release','recheck-native']);
@@ -79,6 +95,7 @@ export function safeCause(error) {
 // A report is data, not an authority to log arbitrary error.report properties.
 export function safePublishReport(value){
   const result={autoRetryAllowed:false};
+  const baseline=baselineObservation(field(value,'baseline_observation'));if(baseline)result.baseline_observation=baseline;
   if(field(value,'worker')==='class-vision-edge')result.worker='class-vision-edge';
   copyText(result,'release',value,shaPattern);
   for(const key of ['version_id','deployment_id'])copyText(result,key,value,uuidPattern);
@@ -102,10 +119,10 @@ export function safePublishReport(value){
   if(rollback){
     result.rollback={};
     const rollbackStatus=field(rollback,'status'),rollbackStage=field(rollback,'stage'),nativeRestored=field(rollback,'native_restored');
-    if(['verified','failed','not-attempted','skipped-not-owner'].includes(rollbackStatus))result.rollback.status=rollbackStatus;
+    if(['verified','restored-degraded','failed','not-attempted','skipped-not-owner'].includes(rollbackStatus))result.rollback.status=rollbackStatus;
     if(reportStages.has(rollbackStage))result.rollback.stage=rollbackStage;
     for(const key of ['native_status','browser_status','native_recheck_status']){const item=field(rollback,key);
-      if(['restored','verified','failed','unverified','not-attempted','skipped-not-owner'].includes(item))result.rollback[key]=item;}
+      if(['restored','verified','degraded','failed','unverified','not-attempted','skipped-not-owner'].includes(item))result.rollback[key]=item;}
     if(typeof nativeRestored==='boolean')result.rollback.native_restored=nativeRestored;
     for(const key of ['deployment_id','observed_deployment_id'])copyText(result.rollback,key,rollback,uuidPattern);
     if(field(rollback,'cause'))result.rollback.cause=safeCause(field(rollback,'cause'));
@@ -117,7 +134,8 @@ export function safePublishReport(value){
     const outcomes=field(rollback,'browser_results');
     if(Array.isArray(outcomes))result.rollback.browser_results=ownItems(outcomes,20).flatMap(v=>{
       const release=field(v,'release'),cause=field(v,'cause');
-      return textMatches(shaPattern,release)?[{release,status:field(v,'status')==='verified'?'verified':'failed',
+      return textMatches(shaPattern,release)?[{release,status:['verified','degraded'].includes(field(v,'status'))?field(v,'status'):'failed',
+        ...(baselineObservation(field(v,'baseline_observation'))?{baseline_observation:baselineObservation(field(v,'baseline_observation'))}:{}),
         ...(cause?{cause:safeCause(cause)}:{})}]:[];});
   }
   const health=field(value,'public_health');
@@ -126,6 +144,11 @@ export function safePublishReport(value){
     for(const key of ['verified','operator_confirmed','diagnostic_delivery_failed']){const item=field(health,key);if(typeof item==='boolean')result.public_health[key]=item;}
     copyText(result.public_health,'release',health,shaPattern);
     if(field(health,'verification_method')==='visible-edge-browser')result.public_health.verification_method='visible-edge-browser';
+    for(const [key,allowed] of [['home',['reachable','unreachable','unknown']],['api',['ready','unavailable','unknown']],
+      ['site_profile',['vue-fallback','server-rendered','vue']]]){const item=field(health,key);if(allowed.includes(item))result.public_health[key]=item;}
+    if(typeof field(health,'backend_ready')==='boolean')result.public_health.backend_ready=field(health,'backend_ready');
+    const shell=field(health,'shell_checks');if(shell){result.public_health.shell_checks={};
+      for(const key of ['public_shell','navigation','login'])if(typeof field(shell,key)==='boolean')result.public_health.shell_checks[key]=field(shell,key);}
   }
   const diagnosticDelivery=field(value,'diagnostic_delivery_failed');if(typeof diagnosticDelivery==='boolean')result.diagnostic_delivery_failed=diagnosticDelivery;
   return result;
@@ -215,6 +238,14 @@ export async function publishFrontend({env = process.env, fetchImpl = fetch,
     candidate = validateCandidate(candidate);
     if (candidate.release !== release || releaseCheck === verifyPublicRelease) throw failure('BROWSER_PROMOTION_REQUIRED');
   }
+  let recoveryDescriptor;try{recoveryDescriptor=Object.getOwnPropertyDescriptor(env,'CLASS_RELEASE_RECOVERY_BASELINE');}
+  catch{throw failure('RECOVERY_BASELINE_INVALID');}
+  const recoveryBaseline=recoveryDescriptor?.value;
+  // Recovery is pinned to one exact 100% previous deployment, never a global
+  // preflight skip. The candidate/native/settings checks below still apply.
+  if(recoveryDescriptor&&(!('value'in recoveryDescriptor)||!textMatches(uuidPattern,recoveryBaseline)||operation!=='promote'
+    ||field(env,'CLASS_RELEASE_BROWSER_PROFILE')!=='server-rendered-shell'||candidate.previous.deployment_id!==recoveryBaseline
+    ||candidate.previous.versions.length!==1||candidate.previous.versions[0].percentage!==100))throw failure('RECOVERY_BASELINE_INVALID');
   const apiRoot = `https://api.cloudflare.com/client/v4/accounts/${account}`;
   async function api(path, {method = 'GET', body, uploadToken} = {}) {
     const headers = {Authorization: `Bearer ${uploadToken || token}`};
@@ -289,6 +320,9 @@ export async function publishFrontend({env = process.env, fetchImpl = fetch,
   if (!manifest['/index.html'] || Object.keys(manifest).some(path => /^\/(api|ws|_service)(\/|$)/.test(path))) throw new Error('Invalid static namespace layout');
   if(operation==='prepare' && distTreeHash(sourceFiles)!==env.VERIFIED_DIST_TREE_SHA256) throw failure('VERIFIED_DIST_TREE_MISMATCH');
   metadata = JSON.parse(await io.readFile(join(here, 'metadata.json'), 'utf8'));
+  const localAssets=bindingsOf(metadata.bindings).filter(binding=>binding.name==='ASSETS');
+  if(localAssets.length>1||localAssets.some(binding=>binding.type!=='assets'))throw failure('ASSETS_BINDING_CONFLICT');
+  if(!localAssets.length)metadata.bindings.push({type:'assets',name:'ASSETS'});
   headersText = await io.readFile(join(here, '_headers'), 'utf8');
   source = await io.readFile(join(here, 'worker.mjs'), 'utf8');
   }
@@ -299,6 +333,7 @@ export async function publishFrontend({env = process.env, fetchImpl = fetch,
   const previous = await currentDeployment();
   const settings = await api(`${scriptPath}/settings`);
   const settingsBindings = bindingsOf(settings?.bindings);
+  if(settingsBindings.some(binding=>binding.name==='ASSETS'&&binding.type!=='assets'))throw failure('ASSETS_BINDING_CONFLICT');
   const inheritanceSource = operation==='prepare'?await latestVersion():null;
   if(operation==='promote' && (await latestVersionId()!==candidate.native_guard.latest_version_id
     || settingsFingerprint(settings,release)!==candidate.native_guard.settings_sha256)) throw failure('CANDIDATE_NATIVE_CONFIGURATION_CHANGED');
@@ -351,6 +386,8 @@ export async function publishFrontend({env = process.env, fetchImpl = fetch,
     version = await versionInfo(candidate.version_id);
   }
   requireSecrets(version.bindings, secretNames);
+  const assetsBindings=version.bindings.filter(binding=>binding.name==='ASSETS');
+  if(assetsBindings.length!==1||assetsBindings[0].type!=='assets')throw failure('ASSETS_BINDING_NOT_PRESERVED');
   if (version.release !== release) throw failure('UPLOADED_RELEASE_MISMATCH');
   if (!await currentMain()) return {status:'skipped', reason:'main-moved-before-deploy', release, version_id:version.version_id};
   const latestBeforePublish = await currentDeployment();
@@ -372,9 +409,12 @@ export async function publishFrontend({env = process.env, fetchImpl = fetch,
     native_guard:nativeGuard,
     stats, previous:snapshot,
   });
+  let degradedPrevious=null;
   if(operation === 'promote') {
-    const preflight=await releaseCheck({origin:publicSite,sha:priorVersions[0].release,purpose:'preflight'});
-    if(preflight?.verified!==true || preflight.release!==priorVersions[0].release) throw failure('BROWSER_PREFLIGHT_FAILED');
+    const preflight=await releaseCheck({origin:publicSite,sha:priorVersions[0].release,purpose:'preflight',
+      ...(recoveryBaseline?{previousDeploymentId:previous.id}:{})});
+    degradedPrevious=recoveryBaseline?degradedBaseline(preflight,priorVersions[0].release,previous.id):null;
+    if((preflight?.verified!==true || preflight.release!==priorVersions[0].release)&&!degradedPrevious) throw failure('BROWSER_PREFLIGHT_FAILED');
     if(!await currentMain()) return {status:'skipped',reason:'main-moved-after-browser-preflight',release};
     if(await latestVersionId()!==candidate.version_id || settingsFingerprint(await api(`${scriptPath}/settings`),release)!==candidate.native_guard.settings_sha256) throw failure('CANDIDATE_NATIVE_CONFIGURATION_CHANGED');
     const fresh=await currentDeployment();
@@ -383,7 +423,8 @@ export async function publishFrontend({env = process.env, fetchImpl = fetch,
   const versions = [{version_id:version.version_id, percentage:100}];
   const marker = `class-release:${release}:${randomUUID()}`;
   const report = {worker, release, version_id:version.version_id,
-    assets:stats.assets, static_bytes:stats.static_bytes, previous:snapshot,autoRetryAllowed:false};
+    assets:stats.assets, static_bytes:stats.static_bytes, previous:snapshot,autoRetryAllowed:false,
+    ...(degradedPrevious?{baseline_observation:degradedPrevious}:{})};
   let ownDeploymentId = null;
   let publishAttempted = false;
   const owns = current => sameVersions(current.versions, versions)
@@ -427,21 +468,23 @@ export async function publishFrontend({env = process.env, fetchImpl = fetch,
       const previousReleases=[...new Set(priorVersions.map(v => v.release))];
       const health = await Promise.allSettled(previousReleases
         .map(async sha => {
-          const result = await releaseCheck({origin:publicSite, sha, fetchImpl, purpose:'rollback'});
-          if (result?.verified !== true || result.release !== sha) throw failure('RESTORED_HEALTH_FAILED');
+          const result = await releaseCheck({origin:publicSite, sha, fetchImpl, purpose:'rollback',
+            ...(degradedPrevious?{previousDeploymentId:previous.id}:{})});
+          if ((result?.verified !== true || result.release !== sha)&&!(degradedPrevious&&degradedBaseline(result,sha,previous.id))) throw failure('RESTORED_HEALTH_FAILED');
           return result;
         }));
       browserResults=health.map((result,index)=>({release:previousReleases[index],
-        status:result.status==='fulfilled'?'verified':'failed',
+        status:result.status==='fulfilled'?(result.value.verified===true?'verified':'degraded'):'failed',
+        ...(result.status==='fulfilled'&&result.value.verified===false?{baseline_observation:degradedBaseline(result.value,previousReleases[index],previous.id)}:{}),
         ...(result.status==='rejected'?{cause:safeCause(result.reason)}:{})}));
-      browserStatus=health.every(result=>result.status==='fulfilled')?'verified':'failed';
+      browserStatus=health.every(result=>result.status==='fulfilled')?(health.every(result=>result.value.verified===true)?'verified':'degraded'):'failed';
       if (health.some(result => result.status !== 'fulfilled')) throw failure('RESTORED_HEALTH_FAILED');
       stage = 'recheck-native';
       nativeRecheckStatus='failed';
       active = await currentDeployment();
       if (active.id !== restoredId || !sameVersions(active.versions, previous.versions)) throw failure('RESTORE_SUPERSEDED');
       nativeRecheckStatus='verified';
-      return {status:'verified', deployment_id:restoredId, versions:previous.versions, releases:priorVersions,
+      return {status:browserStatus==='degraded'?'restored-degraded':'verified', deployment_id:restoredId, versions:previous.versions, releases:priorVersions,
         native_status:'restored',browser_status:browserStatus,native_recheck_status:nativeRecheckStatus,browser_results:browserResults};
     } catch (error) {
       return {status:'failed', stage, cause:safeCause(error),native_restored:restoredNative!==null,restored_native:restoredNative,
