@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {randomUUID} from 'node:crypto';
 import {existsSync, readFileSync} from 'node:fs';
 import {createRequire} from 'node:module';
 import {pathToFileURL} from 'node:url';
@@ -1044,8 +1045,9 @@ test('app-native account default is a returned officer role and disabled creatio
   try{
     const loaded=await modules();authorize(loaded.api);mounted=mount(await loaded.component('Administration.vue'),nativeAccountProps);await flush();
     mounted.state.editAccount();assert.equal(mounted.state.accountForm.role_id,'officer');
-    Object.assign(mounted.state.accountForm,{username:'new-officer',password:'fictional-password',enabled:false});await mounted.state.save();
-    const write=env.calls.find(c=>c.init.method==='POST');assert.ok(write);assert.deepEqual(JSON.parse(write.init.body),{username:'new-officer',role_id:'officer',enabled:false,password:'fictional-password'});
+    const password = randomUUID();
+    Object.assign(mounted.state.accountForm,{username:'new-officer',password,enabled:false});await mounted.state.save();
+    const write=env.calls.find(c=>c.init.method==='POST');assert.ok(write);assert.deepEqual(JSON.parse(write.init.body),{username:'new-officer',role_id:'officer',enabled:false,password});
     assert.equal(mounted.state.mode,null);assert.equal(mounted.state.accountForm.password,'');
   }finally{mounted?.unmount();env.restore();}
 });
@@ -1056,7 +1058,7 @@ test('app-native creation rejects absent empty malformed duplicate or failed rol
     const env=environment(path=>path==='/api/roles'?(response===null?json({detail:'roles unavailable'},503):json(response)):json(nativeAccountRows()));let mounted;
     try{
       const loaded=await modules();authorize(loaded.api);mounted=mount(await loaded.component('Administration.vue'),nativeAccountProps);await flush();
-      mounted.state.editAccount();Object.assign(mounted.state.accountForm,{username:'invalid-role',password:'fictional-password',role_id:'operator'});await mounted.state.save();
+      mounted.state.editAccount();Object.assign(mounted.state.accountForm,{username:'invalid-role',password:randomUUID(),role_id:'operator'});await mounted.state.save();
       assert.equal(env.calls.filter(c=>c.init.method==='POST').length,0);assert.ok(mounted.state.error);assert.equal(mounted.state.accounts.length,0);
     }finally{mounted?.unmount();env.restore();}
   }
@@ -1066,7 +1068,7 @@ test('app-native account rejects self-password reset programmatically and omits 
   const env=environment((path,init)=>init.method==='PUT'?json(nativeAccountRows()[1]):path==='/api/roles'?json(nativeAccountRoles()):json(nativeAccountRows()));let mounted;
   try{
     const loaded=await modules();authorize(loaded.api);mounted=mount(await loaded.component('Administration.vue'),nativeAccountProps);await flush();
-    mounted.state.editAccount(mounted.state.accounts[0]);mounted.state.accountForm.password='fictional-self-reset';await mounted.state.save();
+    mounted.state.editAccount(mounted.state.accounts[0]);mounted.state.accountForm.password=randomUUID();await mounted.state.save();
     assert.equal(env.calls.filter(c=>c.init.method==='PUT').length,0);assert.match(mounted.state.error,/重置自己的密码/);
     mounted.state.editAccount(mounted.state.accounts[1]);assert.equal(mounted.state.accountForm.password,'');await mounted.state.save();
     const write=env.calls.find(c=>c.init.method==='PUT');assert.equal(write.path,'/api/accounts/2');assert.ok(!Object.hasOwn(JSON.parse(write.init.body),'password'));
@@ -1104,9 +1106,10 @@ test('app-native account saves are single-flight and late closed-editor success 
       const loaded=await modules();authorize(loaded.api);mounted=mount(await loaded.component('Administration.vue'),nativeAccountProps);await flush();
       mounted.state.editAccount(mounted.state.accounts[1]);mounted.state.accountForm.enabled=false;const saving=mounted.state.save();await flush();const duplicate=mounted.state.save();await flush();
       assert.equal(env.calls.filter(c=>c.init.method==='PUT').length,1);
-      mounted.state.closeEditor();mounted.state.editAccount();Object.assign(mounted.state.accountForm,{username:'new-draft',password:'private-new-draft'});
+      const draftPassword = randomUUID();
+      mounted.state.closeEditor();mounted.state.editAccount();Object.assign(mounted.state.accountForm,{username:'new-draft',password:draftPassword});
       pending.resolve(failure?json({detail:'old write failed'},409):json(nativeAccountRows()[1]));await Promise.all([saving,duplicate]);await flush();
-      assert.equal(mounted.state.mode,'account');assert.equal(mounted.state.accountForm.username,'new-draft');assert.equal(mounted.state.accountForm.password,'private-new-draft');assert.equal(mounted.state.error,'');
+      assert.equal(mounted.state.mode,'account');assert.equal(mounted.state.accountForm.username,'new-draft');assert.equal(mounted.state.accountForm.password,draftPassword);assert.equal(mounted.state.error,'');
     }finally{mounted?.unmount();env.restore();}
   }
 });
@@ -1117,12 +1120,12 @@ test('app-native account actor switch retires old reads and writes without leaki
   try{
     const loaded=await modules();authorize(loaded.api);const Admin=await loaded.component('Administration.vue');const props=Vue.reactive({...nativeAccountProps});let child;
     mounted=mount({render:()=>Vue.h(Admin,{...props,ref:value=>{child=value;}})});await flush();
-    const state=()=>child.$.setupState;state().editAccount(state().accounts[1]);state().accountForm.password='old-actor-secret';const saving=state().save();await flush();
+    const state=()=>child.$.setupState;state().editAccount(state().accounts[1]);state().accountForm.password=randomUUID();const saving=state().save();await flush();
     props.currentUserId='9';await flush();assert.equal(state().mode,null);assert.equal(state().accountForm.password,'');assert.equal(state().accounts.length,0);assert.equal(state().busy,false);
     props.currentUserId='10';await flush();newLoad.resolve(json(nativeAccountRoles()));await flush();
     oldLoad.resolve(json({detail:'old actor error'},403));write.resolve(json({detail:'old actor write'},409));await saving;await flush();
     assert.equal(state().error,'');assert.deepEqual(state().roles.map(r=>r.id),['admin','officer']);assert.equal(state().accountForm.password,'');
-    props.canAccounts=false;props.canRoles=false;await flush();state().mode='account';Object.assign(state().accountForm,{role_id:'officer',username:'forged',password:'not-sent'});await state().save();
+    props.canAccounts=false;props.canRoles=false;await flush();state().mode='account';Object.assign(state().accountForm,{role_id:'officer',username:'forged',password:randomUUID()});await state().save();
     assert.equal(env.calls.filter(c=>c.init.method==='POST').length,0);
   }finally{mounted?.unmount();env.restore();}
 });
@@ -1133,10 +1136,11 @@ test('app-native late old account finally cannot retire a new actor write or pub
   try{
     const loaded=await modules();authorize(loaded.api);const Admin=await loaded.component('Administration.vue');const props=Vue.reactive({...nativeAccountProps});let child;
     mounted=mount({render:()=>Vue.h(Admin,{...props,ref:value=>{child=value;}})});await flush();const s=()=>child.$.setupState;
-    s().editAccount(s().accounts[1]);s().accountForm.password='old-password';const old=s().save();await flush();
-    props.currentUserId='9';await flush();s().editAccount(s().accounts[1]);s().accountForm.password='new-password';const current=s().save();await flush();
+    s().editAccount(s().accounts[1]);s().accountForm.password=randomUUID();const old=s().save();await flush();
+    const newPassword = randomUUID();
+    props.currentUserId='9';await flush();s().editAccount(s().accounts[1]);s().accountForm.password=newPassword;const current=s().save();await flush();
     assert.equal(s().busy,true);first.resolve(json({detail:'old actor error'},409));await old;await flush();
-    assert.equal(s().busy,true);assert.equal(s().accountForm.password,'new-password');assert.equal(s().error,'');assert.equal(s().mode,'account');
+    assert.equal(s().busy,true);assert.equal(s().accountForm.password,newPassword);assert.equal(s().error,'');assert.equal(s().mode,'account');
     second.resolve(json(nativeAccountRows()[1]));await current;await flush();assert.equal(s().busy,false);assert.equal(s().accountForm.password,'');assert.equal(s().mode,null);
   }finally{mounted?.unmount();env.restore();}
 });
@@ -1146,7 +1150,7 @@ test('app-native account disposal and same-account auth loss clear secret drafts
     const pending=deferred();const env=environment((path,init)=>init.method==='PUT'?pending.promise:path==='/api/roles'?json(nativeAccountRoles()):json(nativeAccountRows()));let mounted;
     try{
       const loaded=await modules();authorize(loaded.api);mounted=mount(await loaded.component('Administration.vue'),nativeAccountProps);await flush();
-      const s=mounted.state;s.editAccount(s.accounts[1]);s.accountForm.password='retired-secret';const saving=s.save();await flush();
+      const s=mounted.state;s.editAccount(s.accounts[1]);s.accountForm.password=randomUUID();const saving=s.save();await flush();
       if(dispose){mounted.unmount();mounted=null;}else loaded.api.setAuthentication('forbidden');await flush();
       assert.equal(s.accountForm.password,'');pending.resolve(json({detail:'late failure'},409));await saving;await flush();
       assert.equal(s.accountForm.password,'');assert.equal(s.error,'');if(!dispose){assert.equal(s.accounts.length,0);assert.equal(s.mode,null);}
