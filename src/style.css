@@ -383,8 +383,42 @@ tbody tr:last-child td { border-bottom: 0; }
 .service-banner > div { flex: 1; min-width: 220px; }
 .service-banner p, .service-banner small { margin-top: 5px; color: #dfc8a7; }
 .service-content { position: relative; }
-.service-content.is-unverified > [inert] { opacity: .4; filter: blur(2px); user-select: none; }
-.service-cover { position: absolute; z-index: 6; inset: 0; min-height: 210px; display: grid; align-content: start; justify-items: start; gap: 12px; padding: 22px; background: #0d1527bd; border-radius: 9px; }
-.service-cover p { max-width: 620px; color: #c8d4e6; }
+.workspace { min-width: 0; }
+.sidebar { overflow-y: auto; }
+.public-workspace, .public-main { display: grid; gap: 20px; min-width: 0; align-content: start; }
+.public-workspace.has-login { grid-template-columns: minmax(0, 1fr) 300px; align-items: start; gap: 24px; }
+.public-main .page-head { margin-bottom: 0; }
+.shell-eyebrow { color: var(--teal) !important; font-size: 11px !important; letter-spacing: .12em; margin: 0 0 9px !important; }
+.shell-intro { display: flex; gap: 16px; align-items: center; padding: 22px; border-color: #2b4d51; background: #152a33; }
+.shell-intro > svg, .module-unavailable > svg { color: var(--teal); }
+.shell-intro p { color: var(--muted); margin-top: 7px; font-size: 13px; }
+.public-modules { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.public-module { display: flex; align-items: flex-start; gap: 13px; padding: 18px; text-align: left; border-color: #243449; }
+.public-module:hover { border-color: #3f736f; background: #172a37; }
+.public-module > svg:first-child { color: #78bfbb; }
+.public-module > svg:last-child { margin-left: auto; color: var(--subtle); }
+.public-module > span { display: grid; gap: 7px; min-width: 0; }
+.public-module small { font-size: 12px; color: var(--muted); line-height: 1.5; }
+.public-module em { font-size: 11px; font-style: normal; color: var(--subtle); }
+.shell-login.login-form { width: 100%; padding: 22px; gap: 15px; }
+.shell-login .login-icon { width: 42px; height: 42px; margin: 0; }
+.shell-login h2 { font-size: 22px; }
+.shell-login .login-submit { margin-top: 0; white-space: normal; }
+.module-unavailable { display: grid; gap: 13px; justify-items: start; padding: 28px; }
+.module-unavailable p { color: var(--muted); max-width: 58ch; }
+.shell-actions { display: flex; gap: 16px; flex-wrap: wrap; }
+.shell-status { padding: 18px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+.shell-status > div { display: grid; gap: 6px; min-width: 0; font-size: 12px; }
+.shell-status span { color: var(--muted); }
+.shell-status strong { overflow-wrap: anywhere; font-weight: 500; }
+@media (max-width: 1150px) { .public-workspace.has-login { grid-template-columns: 1fr; } .shell-login.login-form { max-width: 520px; } }
+@media (max-width: 580px) {
+  .public-modules { grid-template-columns: 1fr; }
+  .public-module, .shell-intro, .shell-login.login-form, .module-unavailable { padding: 16px; }
+  .public-module { gap: 10px; }
+  .shell-intro { align-items: start; }
+  .public-main h1 { font-size: 27px; overflow-wrap: anywhere; }
+  .service-banner > div { min-width: 0; }
+}
 .stale-note { padding: 9px 12px; color: #efd3a4; background: #30291f; border-radius: 6px; font-size: 12px; }
 .preview-note { color: var(--muted); font-size: 11px; padding: 0 14px 10px; }
