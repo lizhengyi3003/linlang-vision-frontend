@@ -194,7 +194,11 @@ function onHash() { applyNavigation(requestHomeNavigation(navState.value, browse
 function confirmNavigation(id: number) { applyNavigation(confirmHomeNavigation(navState.value, id, navigationContext())) }
 function cancelNavigation(id: number) { applyNavigation(cancelHomeNavigation(navState.value, id)) }
 function explain(entry: HomeEntry) { navigate(entry.hash) }
-function cancelNavigationContext() { applyNavigation(invalidateHomeNavigation(navState.value, '会话、权限或采集已变化，请重新选择页面。')) }
+function cancelNavigationContext() {
+  const state = navState.value
+  if (!state.pending && !state.traversal) return
+  applyNavigation(invalidateHomeNavigation(state, '会话、权限或采集已变化，请重新选择页面。'))
+}
 function clearPrivate() {
   camera.value = null; countsReady.value = false; counts.value = { pending: 0, confirmed: 0, dismissed: 0 }
   countsSummary.value = { state: 'not_requested' }; snapshotFlight = undefined
