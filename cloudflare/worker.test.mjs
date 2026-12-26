@@ -1,7 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
-import worker, {namespace, originHeaders, MAX_REQUEST_BYTES} from './worker.mjs';
+import worker, {namespace, originHeaders} from './worker.mjs';
+import * as entry from './worker.mjs';
+
+const UPLOAD_LIMIT_BYTES = 64 * 1024 * 1024;
+
+test('the Worker entry exports only handlers and callable helpers', () => {
+  assert.equal(typeof entry.default.fetch, 'function');
+  for (const [name, value] of Object.entries(entry)) {
+    if (name !== 'default') assert.equal(typeof value, 'function', name);
+  }
+});
 
 const env = {PUBLIC_ORIGIN:'https://vision.feichuan.ltd', ORIGIN_URL:'https://origin-vision.feichuan.ltd',
   CF_ACCESS_CLIENT_ID:'fixture-id', CF_ACCESS_CLIENT_SECRET:'fixture-secret'};
@@ -290,9 +300,21 @@ test('wrong Origin and declared oversized uploads never reach the upstream', asy
   const wrong = await worker.fetch(new Request(`${env.PUBLIC_ORIGIN}/api/chat`, {method:'POST',headers:{Origin:'https://evil.example'}}), env);
   assert.equal(wrong.status, 403);
   const large = await worker.fetch(new Request(`${env.PUBLIC_ORIGIN}/api/subjects/1/photos/batch`, {
-    method:'POST',headers:{Origin:env.PUBLIC_ORIGIN,'Content-Length':String(MAX_REQUEST_BYTES+1)},
+    method:'POST',headers:{Origin:env.PUBLIC_ORIGIN,'Content-Length':String(UPLOAD_LIMIT_BYTES+1)},
   }),env);
   assert.equal(large.status, 413);
+});
+test('an upload declared at the 64 MiB limit is forwarded once', async () => {
+  const original = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => { calls++; return Response.json({ok:true}); };
+  try {
+    const response = await worker.fetch(new Request(env.PUBLIC_ORIGIN + '/api/subjects/1/photos/batch', {
+      method:'POST',headers:{Origin:env.PUBLIC_ORIGIN,'Content-Length':String(UPLOAD_LIMIT_BYTES)},
+    }),env);
+    assert.equal(response.status, 200);
+    assert.equal(calls, 1);
+  } finally { globalThis.fetch = original; }
 });
 test('an offline origin yields one structured error and no write retries', async () => {
   const original = globalThis.fetch; let calls=0;
