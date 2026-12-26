@@ -184,6 +184,7 @@ async function returnHome(t) {t.state.navigate('home'); await flush(); assert.eq
 test('actual App defaults to Home, static package footer, no new summary GET or implicit resources', async () => {
   const t = await app();
   try {
+    assert.equal(t.state.navState.notice, '', 'initial service and identity checks do not cancel navigation');
     assert.equal(t.state.page, 'home'); assert.match(text(t.tree), /业务首页/); assert.deepEqual(pages(t.tree), []);
     assert.match(text(t.tree), new RegExp('应用包版本 v' + JSON.parse(source('package.json')).version.replaceAll('.', '\\.')));
     assert.equal(nodes(t.tree, node => node.type === 'button' && text(node) === '刷新摘要').length, 0);
@@ -266,6 +267,7 @@ test('origin page paths select an honest public module and never authenticate fr
       ? {...ready(), home:'unreachable', api:'unavailable'} : undefined});
     try {
       assert.equal(t.state.route.ok ? t.state.route.route.id : null, target);
+      if (target) assert.equal(t.state.navState.notice, '', 'initial offline service check does not cancel navigation');
       assert.equal(t.state.user, null); assert.deepEqual(pages(t.tree), []);
       assert.deepEqual(t.api.driver.calls.map(call => call.path), ['/_service/status']);
       assert.equal(t.env.location.pathname, pathname);
@@ -446,7 +448,9 @@ test('auth loss invalidates navigation and pending media authorization; old conf
   const grant = deferred(), t = await app({hash:'#dashboard'});
   try {
     t.env.devices.getUserMedia = () => grant.promise; const starting = t.state.control.start(); await flush(); const id = await returnHome(t);
-    t.api.unauthorized(); await flush(); t.state.confirmNavigation(id);
+    t.api.unauthorized(); await flush();
+    assert.match(t.state.navState.notice, /会话、权限或采集已变化/);
+    t.state.confirmNavigation(id);
     const stream = t.env.media(); grant.resolve(stream); await starting; await flush();
     assert.equal(t.state.user, null); assert.equal(t.state.navState.pending, null); assert.equal(t.state.navState.accepted.hash, '#dashboard');
     assert.equal(stream.track.stopped, 1); assert.equal(t.env.sockets.length, 0);
