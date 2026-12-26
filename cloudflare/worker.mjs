@@ -1,4 +1,4 @@
-export const MAX_REQUEST_BYTES = 64 * 1024 * 1024;
+const MAX_REQUEST_BYTES = 64 * 1024 * 1024;
 const MAX_HEALTH_BYTES = 4096;
 const SERVER_RENDERED_PROFILE = 'server-rendered';
 const MODEL_STATES = new Set(['ready', 'loading', 'error']);
